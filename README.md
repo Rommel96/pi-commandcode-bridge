@@ -163,6 +163,7 @@ them by task id.
 | `CMDCODE_BRIDGE_CACHE_TTL_HOURS` | Cache lifetime (default 24) |
 | `CMDCODE_BRIDGE_CMD_SKILLS=1` | Let `cmd` discover and list its own skills (skipped by default with `--no-skills`, see Repeated context) |
 | `CMDCODE_BRIDGE_COMMIT_ATTRIBUTION=keep` | Keep the `Co-authored-by: CommandCodeBot` commit trailer that `cmd` injects (removed by default, see Commit attribution) |
+| `CMDCODE_BRIDGE_KEEP_TASTE_DIR=1` | Keep the empty `.commandcode/taste/taste.md` created by `cmd` in repos that had no `.commandcode/` |
 | `CMDCODE_BRIDGE_NATIVE_AGENT=allow` | Keep `cmd`'s built-in `agent` tool instead of redirecting delegation to Pi's `subagent_run` |
 | `CMDCODE_BRIDGE_SHIM_RUNTIME` | Node-compatible runtime used to spawn the MCP shim (default `node`) |
 | `CMDCODE_BRIDGE_MCP_TIMEOUT` | Exact MCP timeout in ms for the `cmd` child (default: `1800000` / 30 min) |
@@ -190,11 +191,15 @@ tokens, and the saving repeats on every internal request of a run. Skills passed
 `cmd --skill` still load. Set `CMDCODE_BRIDGE_CMD_SKILLS=1` to keep `cmd`'s catalog.
 
 `cmd` also runs a taste-learning request after every run (one extra model request
-that grows with the conversation). It has no per-run switch, and `cmd --config`
-saves settings globally, so the bridge leaves it alone. To turn it off yourself, set
-`"tasteLearning": false` in `~/.commandcode/config.json` (or in a project's
-`.commandcode/settings.local.json`). The `<taste_guidance>` part of `cmd`'s system
-prompt stays either way.
+that grows with the conversation) and initializes `.commandcode/taste/taste.md` in
+the working directory. For repos that had no pre-existing `.commandcode/`, the
+bridge automatically removes the created `.commandcode/taste/taste.md` (only if
+empty) and empty parent directories when `cmd` exits; set
+`CMDCODE_BRIDGE_KEEP_TASTE_DIR=1` to keep it. Because `cmd` has no per-run switch
+and `cmd --config` saves settings globally, setting `"tasteLearning": false` in
+`~/.commandcode/config.json` (or in a project's `.commandcode/settings.local.json`)
+is still recommended to avoid the extra taste-learning request at the end of each
+run. The `<taste_guidance>` part of `cmd`'s system prompt stays either way.
 
 ## How a request runs
 
