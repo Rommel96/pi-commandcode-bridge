@@ -33,6 +33,7 @@ import {
 } from "./mcp/register.js";
 import { matchToolResult } from "./mcp/results.js";
 import { writeSteeringMod } from "./mcp/steering.js";
+import { cleanupCreatedTasteDir, shouldCleanupTasteDir, snapshotCommandcodeDir } from "./taste-cleanup.js";
 
 /** The provider request payload passed to `options.onPayload` (spec R6). */
 export interface CmdPayload {
@@ -278,6 +279,7 @@ async function runCmdTurn(
 	}
 
 	const cwd = process.cwd();
+	const tasteSnapshot = shouldCleanupTasteDir(env) ? snapshotCommandcodeDir(cwd) : undefined;
 	let broker: Broker | undefined;
 	let serverName = "";
 
@@ -493,34 +495,38 @@ async function runCmdTurn(
 		if (killTimer) clearTimeout(killTimer);
 		signal?.removeEventListener("abort", onAbort);
 		void (async () => {
-			await processing;
-			const sess = activeSessions.get(key);
-			const curStream = sess ? sess.stream : stream;
-			const curBlocks = sess ? sess.blocks : blocks;
-			const curFinalize = sess ? sess.finalize : finalize;
+			try {
+				await processing;
+				const sess = activeSessions.get(key);
+				const curStream = sess ? sess.stream : stream;
+				const curBlocks = sess ? sess.blocks : blocks;
+				const curFinalize = sess ? sess.finalize : finalize;
 
-			const ok = code === 0 && resultLine !== null && resultLine.subtype === "success";
-			if (ok) {
-				const sessionId = resultLine.sessionId ?? runSessionId;
-				if (sessionId) bindings.set(key, { cmdSessionId: sessionId });
-				// F3: a run that emitted only thinking must still surface
-				// finalText as text before done.
-				const finalText = typeof resultLine.finalText === "string" ? resultLine.finalText : "";
-				const hasText = curBlocks.partial.content.some(
-					(b) => b.type === "text" && b.text.length > 0,
-				);
-				if (!hasText && finalText) {
-					appendText(curStream, curBlocks, finalText);
+				const ok = code === 0 && resultLine !== null && resultLine.subtype === "success";
+				if (ok) {
+					const sessionId = resultLine.sessionId ?? runSessionId;
+					if (sessionId) bindings.set(key, { cmdSessionId: sessionId });
+					// F3: a run that emitted only thinking must still surface
+					// finalText as text before done.
+					const finalText = typeof resultLine.finalText === "string" ? resultLine.finalText : "";
+					const hasText = curBlocks.partial.content.some(
+						(b) => b.type === "text" && b.text.length > 0,
+					);
+					if (!hasText && finalText) {
+						appendText(curStream, curBlocks, finalText);
+					}
+					curBlocks.partial.usage = toPiUsage(lastRequestUsage ?? resultLine.usage);
+					curFinalize("stop");
+					return;
 				}
-				curBlocks.partial.usage = toPiUsage(lastRequestUsage ?? resultLine.usage);
-				curFinalize("stop");
-				return;
+				const exitDesc = code === null ? "killed" : `exit ${code}`;
+				let message = resultLine ? `cmd failed (${exitDesc})` : `cmd produced no result (${exitDesc})`;
+				const tail = stderrTail.trim();
+				if (tail) message += `\n${tail}`;
+				curFinalize("error", message);
+			} finally {
+				if (tasteSnapshot) cleanupCreatedTasteDir(cwd, tasteSnapshot);
 			}
-			const exitDesc = code === null ? "killed" : `exit ${code}`;
-			let message = resultLine ? `cmd failed (${exitDesc})` : `cmd produced no result (${exitDesc})`;
-			const tail = stderrTail.trim();
-			if (tail) message += `\n${tail}`;
-			curFinalize("error", message);
 		})();
 	});
 }
