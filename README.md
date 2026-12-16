@@ -67,8 +67,8 @@ still the leaner fit: no extra system prompt per run and Pi drives tools directl
 ## Install
 
 ```bash
+pi install npm:pi-commandcode-bridge                     # recommended (npm)
 pi install git:github.com/Rommel96/pi-commandcode-bridge # straight from GitHub, no clone needed
-pi install npm:pi-commandcode-bridge
 pi install /path/to/pi-commandcode-bridge                # from a checkout
 ```
 
