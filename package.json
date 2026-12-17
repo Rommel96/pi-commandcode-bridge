@@ -1,6 +1,6 @@
 {
   "name": "pi-commandcode-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Command Code CLI provider for Pi — works on Go and all plans without API access, discovers models from cmd, and bridges Pi tools & subagents over MCP.",
   "keywords": [
     "pi-package",
