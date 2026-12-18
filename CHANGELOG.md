@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.0](https://github.com/Rommel96/pi-commandcode-bridge/compare/pi-commandcode-bridge-v0.3.0...pi-commandcode-bridge-v0.4.0) (2026-12-18)
+
+
+### Features
+
+* add cold-start model discovery notice and collision-free cache writes ([33c9780](https://github.com/Rommel96/pi-commandcode-bridge/commit/33c97802617a2804638ac7137078b4bac20c4e68))
+
+
+### Bug Fixes
+
+* harden MCP IPC, token file auth, and provider turn lifecycle ([54c1de3](https://github.com/Rommel96/pi-commandcode-bridge/commit/54c1de3d0dcbb801c4c79c9cb3fe655d7f439a43))
+
+
+### Documentation
+
+* highlight  Go plan positioning, Quickstart, badges, and gallery preview ([acc2d8c](https://github.com/Rommel96/pi-commandcode-bridge/commit/acc2d8c8c2c2a2d13364174c91374f44b65dc25b))
+
 ## [0.3.0](https://github.com/Rommel96/pi-commandcode-bridge/compare/pi-commandcode-bridge-v0.2.0...pi-commandcode-bridge-v0.3.0) (2026-12-17)
 
 
