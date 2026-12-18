@@ -51,5 +51,11 @@ jobs:
       - name: Run tests
         run: bun test
 
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Pack dry-run
+        run: npm pack --dry-run
+
       - name: Publish to npm
         run: npm publish --provenance --access public

@@ -1,7 +1,7 @@
 {
   "name": "pi-commandcode-bridge",
   "version": "0.3.0",
-  "description": "Command Code CLI provider for Pi — works on Go and all plans without API access, discovers models from cmd, and bridges Pi tools & subagents over MCP.",
+  "description": "Use Command Code in Pi from the $1 Go plan up to any plan — no API key needed (uses cmd login), live model discovery, and Pi tools/subagents over MCP.",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -10,9 +10,12 @@
     "pi",
     "commandcode",
     "command-code",
-    "cmd",
-    "cli",
+    "command-code-go",
     "go-plan",
+    "no-api-key",
+    "cmd",
+    "cmd-login",
+    "cli",
     "provider",
     "mcp",
     "subagents",
@@ -25,6 +28,9 @@
   ],
   "type": "module",
   "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
   "author": "Rommel96 (https://github.com/Rommel96)",
   "homepage": "https://github.com/Rommel96/pi-commandcode-bridge#readme",
   "repository": {
@@ -40,12 +46,14 @@
     "README.md"
   ],
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
   },
   "pi": {
     "extensions": [
       "./extensions"
-    ]
+    ],
+    "image": "https://raw.githubusercontent.com/Rommel96/pi-commandcode-bridge/main/assets/preview.png"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -55,5 +63,12 @@
     "@earendil-works/pi-coding-agent": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.8.0"
   }
 }
