@@ -17,6 +17,9 @@
  *                         (base64 JSON) or PICC_SHIM_TOOLS also accepted
  *   PICC_SHIM_TOKEN_FILE  path to private (0600) file holding the per-run IPC
  *                         auth token; PICC_SHIM_TOKEN accepted as fallback
+ *   PICC_BRIDGE_CHILD     per-run child nonce inherited from the spawned `cmd`
+ *                         and forwarded as `child` so the broker can tell this
+ *                         run's cmd apart from another session's
  */
 import net from "node:net";
 import { readFileSync } from "node:fs";
@@ -72,7 +75,8 @@ function parseArgs(argv, env) {
 			fail("shim: unable to read PICC_SHIM_TOKEN_FILE");
 		}
 	}
-	return { socket, tools, token };
+	const child = env.PICC_BRIDGE_CHILD || undefined;
+	return { socket, tools, token, child };
 }
 
 // ---------------------------------------------------------------------------
@@ -96,11 +100,13 @@ class RouterLink {
 	#socket = null;
 	#connecting = null;
 	#token;
+	#child;
 	#parked = new Map(); // ipc frame id -> onResult({content,isError})
 
-	constructor(endpoint, token) {
+	constructor(endpoint, token, child) {
 		this.#endpoint = endpoint;
 		this.#token = token;
+		this.#child = child;
 	}
 
 	/** Connect (or reuse). Resolves with the socket. */
@@ -176,7 +182,7 @@ class RouterLink {
 		const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 		return new Promise((resolve) => {
 			this.#parked.set(id, resolve);
-			socket.write(JSON.stringify({ v: 1, id, kind: "call", name, arguments: args, token: this.#token, ppid: process.ppid }) + "\n");
+			socket.write(JSON.stringify({ v: 1, id, kind: "call", name, arguments: args, token: this.#token, child: this.#child }) + "\n");
 		});
 	}
 
@@ -193,8 +199,8 @@ class RouterLink {
 // ---------------------------------------------------------------------------
 
 export function main(argv = process.argv.slice(2), env = process.env) {
-	const { socket, tools, token } = parseArgs(argv, env);
-	const link = new RouterLink(socket, token);
+	const { socket, tools, token, child } = parseArgs(argv, env);
+	const link = new RouterLink(socket, token, child);
 	const known = new Set(tools.map((t) => t.name));
 
 	const onRequest = (id, method, params) => {

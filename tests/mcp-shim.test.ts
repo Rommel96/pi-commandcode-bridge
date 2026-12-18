@@ -204,6 +204,21 @@ test("shim parks tools/call until the broker answers, then maps the result to MC
 	}
 });
 
+test("shim forwards PICC_BRIDGE_CHILD as the child nonce of every call frame", async () => {
+	const broker = fakeBroker(sandboxDir());
+	const shim = new ShimProc(broker.socketPath, { PICC_BRIDGE_CHILD: "nonce-from-cmd-env" });
+	try {
+		const pending = shim.rpc("tools/call", { name: "subagent_run", arguments: {} });
+		await Bun.sleep(120);
+		expect(broker.calls.length).toBe(1);
+		expect(broker.calls[0]!.child).toBe("nonce-from-cmd-env");
+		broker.respond(0, { content: [{ type: "text", text: "ok" }], isError: false });
+		ShimProc.ok(await pending);
+	} finally {
+		shim.kill();
+	}
+});
+
 test("shim maps a broker error result to MCP isError and keeps serving", async () => {
 	const broker = fakeBroker(sandboxDir());
 	const shim = new ShimProc(broker.socketPath);

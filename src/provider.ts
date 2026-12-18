@@ -22,10 +22,11 @@ import {
 } from "./lean-mod.js";
 import { attributionArgs } from "./attribution.js";
 import { defaultCmdBin, resolveBin } from "./bin.js";
+import { resolveLaunch } from "./launch.js";
 import { specFor, toCmdEffort } from "./models.js";
 import { buildDeltaPrompt, buildInitialPrompt, messageText } from "./prompt.js";
 import {
-	startBroker,
+	openBroker,
 	resultToMcpContent,
 	type Broker,
 	type BrokerCall,
@@ -340,50 +341,50 @@ async function runCmdTurn(
 	const cwd = process.cwd();
 	const tasteSnapshot = shouldCleanupTasteDir(env) ? snapshotCommandcodeDir(cwd) : undefined;
 	let broker: Broker | undefined;
+	let spawnEnv = env;
 	let serverName = "";
 
 	if (tools.length > 0) {
 		await removeStaleBridgeServers(bin, env, cwd);
 		serverName = mcpServerName(key, randomBytes(4).toString("hex"));
-		broker = startBroker({
-			tools,
-			onCall: (call) => {
-				const sess = activeSessions.get(key);
-				if (!sess || sess.closed) {
-					broker?.respond(call.id, {
-						content: [{ type: "text", text: "bridge: turn already closed" }],
-						isError: true,
-					});
-					return;
-				}
-				if (sess.turnFinished) {
-					sess.broker.respond(call.id, {
-						content: [{ type: "text", text: "bridge: turn already yielded; retry tool call on next turn" }],
-						isError: true,
-					});
-					return;
-				}
-				appendToolCall(sess.stream, sess.blocks, call);
-				if (sess.toolUseTimer) clearTimeout(sess.toolUseTimer);
-				sess.toolUseTimer = setTimeout(() => {
-					sess.finalize("toolUse");
-				}, 25);
-			},
-		});
-
-		const brokerReady = (broker as { ready?: Promise<void> }).ready;
-		if (brokerReady) {
-			try {
-				await brokerReady;
-			} catch (error) {
-				broker.close();
-				broker = undefined;
-				serverName = "";
-				const reason = error instanceof Error ? error.message : String(error);
-				process.stderr.write(
-					`[pi-commandcode-bridge] MCP broker unavailable (${reason}); running cmd without bridged Pi tools\n`,
-				);
-			}
+		try {
+			broker = await openBroker({
+				tools,
+				// Documented override for troubleshooting and tests (README, Configuration).
+				endpoint: env.CMDCODE_BRIDGE_BROKER_ENDPOINT || undefined,
+				onCall: (call) => {
+					const sess = activeSessions.get(key);
+					if (!sess || sess.closed) {
+						broker?.respond(call.id, {
+							content: [{ type: "text", text: "bridge: turn already closed" }],
+							isError: true,
+						});
+						return;
+					}
+					if (sess.turnFinished) {
+						sess.broker.respond(call.id, {
+							content: [{ type: "text", text: "bridge: turn already yielded; retry tool call on next turn" }],
+							isError: true,
+						});
+						return;
+					}
+					appendToolCall(sess.stream, sess.blocks, call);
+					if (sess.toolUseTimer) clearTimeout(sess.toolUseTimer);
+					sess.toolUseTimer = setTimeout(() => {
+						sess.finalize("toolUse");
+					}, 25);
+				},
+			});
+		} catch (error) {
+			broker = undefined;
+			serverName = "";
+			// A broker that cannot listen must not take the host down: this run
+			// continues without bridged Pi tools and says why once.
+			appendThinking(
+				stream,
+				blocks,
+				`[bridge: Pi tools unavailable this run: ${(error as Error).message}]`,
+			);
 		}
 
 		if (broker) {
@@ -421,6 +422,9 @@ async function runCmdTurn(
 					return;
 				}
 			}
+			// Only the spawned cmd child carries the nonce; cmd passes its env to
+			// the MCP servers it starts, so the shim can prove which run it serves.
+			spawnEnv = { ...env, PICC_BRIDGE_CHILD: broker.childNonce };
 		}
 	}
 
@@ -451,9 +455,10 @@ async function runCmdTurn(
 
 	let child;
 	try {
-		child = spawn(bin, payload.argv, {
+		const launch = resolveLaunch(bin, spawnEnv);
+		child = spawn(launch.command, [...launch.args, ...payload.argv], {
 			cwd,
-			env,
+			env: spawnEnv,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		trackChild(child);
@@ -472,7 +477,6 @@ async function runCmdTurn(
 
 	let session: ActiveSession | undefined;
 	if (broker) {
-		broker.bindChild(child.pid);
 		session = {
 			key,
 			child,
