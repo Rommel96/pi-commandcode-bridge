@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { normalizeContext, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import {
@@ -15,6 +15,7 @@ import {
 	userMsg,
 } from "./helpers.js";
 import { streamSimple } from "../src/provider.js";
+import { mcpServerName } from "../src/mcp/register.js";
 
 const MODEL_ID = "gpt-6-luna";
 
@@ -406,4 +407,80 @@ test("superseded turn: new user message without toolResult restarts cleanly", as
 		? done2.message.content.filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text").map((b) => b.text).join("")
 		: "";
 	expect(text).toContain("Fresh response");
+});
+
+test("superseded turn awaits cleanup and uses a distinct server name", async () => {
+	const sb = sandbox();
+	const mcpDir = path.join(sb.dir, "mcp-servers");
+	setScenario(sb, {
+		script: [
+			{ emit: runStart("S-SUP-1") },
+			{
+				call_mcp: {
+					serverPrefix: "pi-cmd-bridge-",
+					tool: "subagent_run",
+					args: { task: "initial" },
+				},
+			},
+			{ hang: true },
+		],
+	});
+
+	const context = normalizeContext({
+		systemPrompt: "Orchestrator",
+		messages: [userMsg("first task")],
+		tools: [SUBAGENT_TOOL],
+	});
+
+	let turn1Servers: string[] = [];
+	const events1 = await collectEvents(
+		streamSimple(testModel(MODEL_ID), context, {
+			env: stubEnv(sb),
+			sessionId: "supersede-cleanup-session",
+			onProviderStreamEvent: async (data) => {
+				const ev = (data as { event?: { type?: string } })?.event;
+				if (ev?.type === "run_start" && existsSync(mcpDir)) {
+					turn1Servers = readdirSync(mcpDir);
+				}
+			},
+		}),
+	);
+	expect(events1.some((e) => e.type === "done" && e.reason === "toolUse")).toBe(true);
+	expect(turn1Servers).toHaveLength(1);
+
+	setScenario(sb, {
+		script: [
+			{ emit: runStart("S-SUP-2") },
+			{ emit: textDelta("Second run") },
+			{ emit: resultLine("S-SUP-2", "Second run") },
+		],
+	});
+
+	let turn2Servers: string[] = [];
+	const freshContext = normalizeContext({
+		systemPrompt: "Orchestrator",
+		messages: [userMsg("supersede")],
+		tools: [SUBAGENT_TOOL],
+	});
+
+	const events2 = await collectEvents(
+		streamSimple(testModel(MODEL_ID), freshContext, {
+			env: stubEnv(sb),
+			sessionId: "supersede-cleanup-session",
+			onProviderStreamEvent: async (data) => {
+				const ev = (data as { event?: { type?: string } })?.event;
+				if (ev?.type === "run_start" && existsSync(mcpDir)) {
+					turn2Servers = readdirSync(mcpDir);
+				}
+			},
+		}),
+	);
+	expect(events2.some((e) => e.type === "done" && e.reason === "stop")).toBe(true);
+	// Turn 1's server was unregistered before turn 2 started.
+	expect(turn2Servers).toHaveLength(1);
+	if (mcpServerName("k", "a") !== mcpServerName("k", "b")) {
+		expect(turn2Servers[0]).not.toBe(turn1Servers[0]);
+	}
+	// Clean completion awaited unregisterMcpServer before stream.end().
+	expect(existsSync(mcpDir) ? readdirSync(mcpDir) : []).toHaveLength(0);
 });

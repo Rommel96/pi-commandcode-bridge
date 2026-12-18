@@ -1,5 +1,8 @@
 import { test, expect } from "bun:test";
+import { normalizeContext, type Tool } from "@earendil-works/pi-ai";
+import { streamSimple } from "../src/provider.js";
 import {
+	collectEvents,
 	isAlive,
 	runStart,
 	runTurn,
@@ -8,6 +11,7 @@ import {
 	stubEnv,
 	testModel,
 	textDelta,
+	toolResultMsg,
 	userMsg,
 	waitFor,
 	waitForRecord,
@@ -61,6 +65,76 @@ test("abort escalates to SIGKILL when the child ignores SIGTERM", async () => {
 	const events = await turn;
 
 	const last = events[events.length - 1]!;
+	if (last.type !== "error") throw new Error(`expected error terminal, got ${last.type}`);
+	expect(last.reason).toBe("aborted");
+
+	const dead = await waitFor(() => (isAlive(rec.pid) ? null : true), 10_000);
+	expect(dead).toBe(true);
+}, 20_000);
+
+test("re-attached turn abort escalates to SIGKILL when child ignores SIGTERM", async () => {
+	const subagentTool: Tool = {
+		name: "subagent_run",
+		description: "Run a subagent",
+		parameters: {
+			type: "object",
+			required: ["task"],
+			properties: { task: { type: "string" } },
+		},
+	};
+	const sb = sandbox();
+	setScenario(sb, {
+		script: [
+			{ emit: runStart("S11") },
+			{
+				call_mcp: {
+					serverPrefix: "pi-cmd-bridge-",
+					tool: "subagent_run",
+					args: { task: "hang" },
+				},
+			},
+			{ hang: true },
+		],
+		ignoreSigterm: true,
+	});
+
+	const context = normalizeContext({
+		systemPrompt: "S",
+		messages: [userMsg("q")],
+		tools: [subagentTool],
+	});
+	const events1 = await collectEvents(
+		streamSimple(testModel(MODEL_ID), context, {
+			env: stubEnv(sb),
+			sessionId: "abort-reattach-sigkill",
+		}),
+	);
+	const done1 = events1.find((e) => e.type === "done");
+	if (!done1 || done1.type !== "done" || done1.reason !== "toolUse") {
+		throw new Error("expected toolUse done event on turn 1");
+	}
+	const rec = await waitForRecord(sb);
+
+	const controller = new AbortController();
+	const turn2 = collectEvents(
+		streamSimple(
+			testModel(MODEL_ID),
+			normalizeContext({
+				systemPrompt: "S",
+				messages: [...context.messages, done1.message, toolResultMsg("subagent_run", "ok")],
+				tools: [subagentTool],
+			}),
+			{
+				env: stubEnv(sb),
+				sessionId: "abort-reattach-sigkill",
+				signal: controller.signal,
+			},
+		),
+	);
+
+	setTimeout(() => controller.abort(), 40);
+	const events2 = await turn2;
+	const last = events2[events2.length - 1]!;
 	if (last.type !== "error") throw new Error(`expected error terminal, got ${last.type}`);
 	expect(last.reason).toBe("aborted");
 

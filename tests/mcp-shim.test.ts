@@ -7,13 +7,14 @@
  * resolves them when Pi returns the tool result on a later turn.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, test, expect } from "bun:test";
 import { startIpcServer, type IpcServer } from "../src/mcp/ipc.js";
 
 const SHIM_PATH = path.join(import.meta.dir, "..", "src", "mcp", "shim.js");
+const PKG_VERSION = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "package.json"), "utf8")).version;
 
 const TOOLS = [
 	{
@@ -29,10 +30,10 @@ class ShimProc {
 	private waiters: Array<(line: string) => void> = [];
 	private buffer = "";
 
-	constructor(socketPath: string) {
+	constructor(socketPath: string, extraEnv: Record<string, string> = {}) {
 		this.proc = spawn(process.execPath, [SHIM_PATH], {
 			stdio: ["pipe", "pipe", "pipe"],
-			env: { ...process.env, PICC_SHIM_SOCKET: socketPath, PICC_SHIM_TOOLS: toolsB64(TOOLS) },
+			env: { ...process.env, PICC_SHIM_SOCKET: socketPath, PICC_SHIM_TOOLS: toolsB64(TOOLS), ...extraEnv },
 		});
 		this.proc.stdout!.setEncoding("utf8");
 		this.proc.stdout!.on("data", (chunk: string) => {
@@ -159,6 +160,7 @@ test("shim answers initialize, tools/list and ping from argv without asking the 
 		const init = ShimProc.ok(await shim.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} }));
 		expect(init.capabilities.tools).toBeDefined();
 		expect(init.serverInfo.name).toBe("pi-commandcode-bridge");
+		expect(init.serverInfo.version).toBe(PKG_VERSION);
 		expect(init.protocolVersion).toBe("2025-06-18");
 
 		const ping = ShimProc.ok(await shim.rpc("ping"));
@@ -259,5 +261,29 @@ test("an unknown tool name answers in-shim without touching the broker", async (
 		expect(broker.calls.length).toBe(0);
 	} finally {
 		shim.kill();
+	}
+});
+
+test("shim reads auth token from PICC_SHIM_TOKEN_FILE and authenticates with IPC server", async () => {
+	const dir = sandboxDir();
+	const socketPath = path.join(dir, "auth.sock");
+	const tokenFile = path.join(dir, "token");
+	const token = "file-token-secret-value-123456";
+	writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+
+	const server = startIpcServer(
+		socketPath,
+		(call) => ({ content: [{ type: "text", text: `authed:${call.name}` }], isError: false }),
+		{ token },
+	);
+	await server.ready;
+	const shim = new ShimProc(socketPath, { PICC_SHIM_TOKEN_FILE: tokenFile });
+	try {
+		const result = ShimProc.ok(await shim.rpc("tools/call", { name: "subagent_run", arguments: { task: "hi" } }));
+		expect(result.isError ?? false).toBe(false);
+		expect(result.content).toEqual([{ type: "text", text: "authed:subagent_run" }]);
+	} finally {
+		shim.kill();
+		server.close();
 	}
 });

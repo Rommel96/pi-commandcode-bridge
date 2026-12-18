@@ -44,6 +44,8 @@ export type IpcRouteHandler = (call: IpcBrokerCall) => IpcBrokerResult | Promise
 export interface IpcServer {
 	/** The endpoint the shim was pointed at (unix socket file, or `\\.\pipe\<name>`). */
 	path: string;
+	/** Resolves once the server is listening; rejects if binding fails. */
+	ready: Promise<void>;
 	/** Settle one parked call out-of-band (same id the shim used). */
 	respond: (id: string, result: IpcBrokerResult) => void;
 	close: () => void;
@@ -61,6 +63,7 @@ export function toolDefs(
 }
 
 const FRAME_LIMIT = 1024 * 1024;
+const INBOUND_FRAME_LIMIT = 4 * 1024 * 1024;
 
 function isPipeEndpoint(path: string): boolean {
 	return path.startsWith("\\\\");
@@ -85,6 +88,11 @@ export function startIpcServer(path: string, handler: IpcRouteHandler, options: 
 		let buffer = "";
 		conn.setEncoding("utf8");
 		conn.on("data", (chunk: string) => {
+			if (buffer.length + chunk.length > INBOUND_FRAME_LIMIT) {
+				buffer = "";
+				conn.destroy();
+				return;
+			}
 			buffer += chunk;
 			let idx = buffer.indexOf("\n");
 			while (idx >= 0) {
@@ -151,6 +159,28 @@ export function startIpcServer(path: string, handler: IpcRouteHandler, options: 
 		);
 	}
 
+	let settled = false;
+	let resolveReady!: () => void;
+	let rejectReady!: (err: Error) => void;
+	const ready = new Promise<void>((resolve, reject) => {
+		resolveReady = resolve;
+		rejectReady = reject;
+	});
+	// Prevent unhandledRejection when callers do not await `ready`.
+	ready.catch(() => {});
+
+	server.on("listening", () => {
+		if (settled) return;
+		settled = true;
+		resolveReady();
+	});
+	server.on("error", (err: Error) => {
+		if (!settled) {
+			settled = true;
+			rejectReady(err);
+		}
+	});
+
 	// A stale socket file from a crashed previous run fails listen() with EADDRINUSE; unlink first.
 	if (!isPipeEndpoint(path)) {
 		try {
@@ -163,6 +193,7 @@ export function startIpcServer(path: string, handler: IpcRouteHandler, options: 
 
 	return {
 		path,
+		ready,
 		respond: (id, result) => {
 			const settle = parked.get(id);
 			if (settle) settle(result);

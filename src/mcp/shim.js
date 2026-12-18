@@ -8,19 +8,29 @@
  * result arrives; that is what lets the cmd model yield tool calls back to Pi.
  *
  * Kept dependency-free ON PURPOSE (plain node / bun, no build step).
- * Configuration arrives on argv only:
+ * Configuration arrives via env (or argv for standalone use):
  *
- *   node shim.js --socket <unix file | \\.\pipe\<name>> --tools <base64-json>
- *
- *   --socket  broker endpoint (unix socket file or \\.\pipe\<name>)
- *   --tools   base64 JSON of the advertised tool definitions
- *             [{name, description?, inputSchema?}, ...]; env PICC_SHIM_TOOLS
- *             may carry the same payload (argv wins).
+ *   PICC_SHIM_SOCKET      broker endpoint (unix socket file or \\.\pipe\<name>);
+ *                         also accepted as `--socket <endpoint>`
+ *   PICC_SHIM_TOOLS_FILE  path to JSON array of advertised tool definitions
+ *                         [{name, description?, inputSchema?}, ...]; `--tools`
+ *                         (base64 JSON) or PICC_SHIM_TOOLS also accepted
+ *   PICC_SHIM_TOKEN_FILE  path to private (0600) file holding the per-run IPC
+ *                         auth token; PICC_SHIM_TOKEN accepted as fallback
  */
 import net from "node:net";
 import { readFileSync } from "node:fs";
 
-const SERVER_INFO = { name: "pi-commandcode-bridge", version: "0.2.0" };
+function readPackageVersion() {
+	try {
+		const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+		return typeof pkg?.version === "string" && pkg.version ? pkg.version : "0.0.0";
+	} catch {
+		return "0.0.0";
+	}
+}
+
+const SERVER_INFO = { name: "pi-commandcode-bridge", version: readPackageVersion() };
 
 // ---------------------------------------------------------------------------
 // argv configuration
@@ -52,8 +62,16 @@ function parseArgs(argv, env) {
 		fail("shim: tools must decode to a JSON array");
 	}
 	if (!Array.isArray(tools)) fail("shim: --tools must decode to a JSON array");
-	// Optional only for standalone use; the bridge always sets it.
-	const token = env.PICC_SHIM_TOKEN || undefined;
+	// Optional only for standalone use; the bridge always sets PICC_SHIM_TOKEN_FILE.
+	let token = env.PICC_SHIM_TOKEN || undefined;
+	if (env.PICC_SHIM_TOKEN_FILE) {
+		try {
+			const fileToken = readFileSync(env.PICC_SHIM_TOKEN_FILE, "utf8").trim();
+			if (fileToken) token = fileToken;
+		} catch {
+			fail("shim: unable to read PICC_SHIM_TOKEN_FILE");
+		}
+	}
 	return { socket, tools, token };
 }
 

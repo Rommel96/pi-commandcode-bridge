@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	createAssistantMessageEventStream,
 	getCurrentSystemPrompt,
@@ -15,7 +15,7 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { attributionArgs } from "./attribution.js";
-import { resolveBin } from "./bin.js";
+import { defaultCmdBin, resolveBin } from "./bin.js";
 import { specFor, toCmdEffort } from "./models.js";
 import { buildDeltaPrompt, buildInitialPrompt, messageText } from "./prompt.js";
 import {
@@ -45,6 +45,91 @@ export interface CmdPayload {
 
 const STDERR_TAIL_CHARS = 2000;
 const SIGKILL_DELAY_MS = 5000;
+const UNREGISTER_TIMEOUT_MS = 2000;
+
+/** Active `cmd` child processes so abrupt Pi exits do not orphan them. */
+const activeChildren = new Set<ReturnType<typeof spawn>>();
+let exitHookRegistered = false;
+
+function trackChild(child: ReturnType<typeof spawn>): void {
+	activeChildren.add(child);
+	if (!exitHookRegistered) {
+		exitHookRegistered = true;
+		process.once("exit", () => {
+			for (const c of activeChildren) {
+				try {
+					c.kill("SIGTERM");
+				} catch {
+					/* already gone */
+				}
+			}
+			activeChildren.clear();
+		});
+	}
+	const untrack = (): void => {
+		activeChildren.delete(child);
+	};
+	child.once("error", untrack);
+	child.once("exit", untrack);
+	child.once("close", untrack);
+}
+
+function killWithEscalation(
+	child: ReturnType<typeof spawn>,
+	delayMs: number = SIGKILL_DELAY_MS,
+): ReturnType<typeof setTimeout> {
+	try {
+		child.kill("SIGTERM");
+	} catch {
+		/* already gone */
+	}
+	const timer = setTimeout(() => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	}, delayMs);
+	timer.unref?.();
+	return timer;
+}
+
+async function unregisterMcpServerBounded(
+	bin: string,
+	env: NodeJS.ProcessEnv,
+	serverName: string,
+	cwd: string,
+	timeoutMs: number = UNREGISTER_TIMEOUT_MS,
+): Promise<void> {
+	if (!serverName) return;
+	try {
+		await Promise.race([
+			unregisterMcpServer(bin, env, serverName, cwd),
+			new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+		]);
+	} catch {
+		/* best-effort cleanup */
+	}
+}
+
+function isEnoent(error: unknown): boolean {
+	if (error && typeof error === "object" && (error as NodeJS.ErrnoException).code === "ENOENT") {
+		return true;
+	}
+	const msg = error instanceof Error ? error.message : String(error);
+	return /\bENOENT\b/i.test(msg);
+}
+
+function formatSpawnError(bin: string, error: unknown): string {
+	const msg = error instanceof Error ? error.message : String(error);
+	if (isEnoent(error)) {
+		return (
+			`cannot start ${bin}: ${msg}. ` +
+			`Install the Command Code CLI (${defaultCmdBin()}), run \`cmd login\`, or set CMDCODE_BRIDGE_BIN.`
+		);
+	}
+	return `cannot start cmd: ${msg}`;
+}
 
 /** In-memory Pi conversation -> `cmd` session binding (spec R5). */
 const bindings = new Map<string, { cmdSessionId: string }>();
@@ -119,6 +204,14 @@ async function runCmdTurn(
 			if (!hasMatchingResult) {
 				// Turn arrived without tool results: supersede previous run
 				existing.closed = true;
+				if (existing.toolUseTimer) {
+					clearTimeout(existing.toolUseTimer);
+					existing.toolUseTimer = undefined;
+				}
+				if (existing.killTimer) {
+					clearTimeout(existing.killTimer);
+					existing.killTimer = undefined;
+				}
 				activeSessions.delete(key);
 				try {
 					existing.child.kill("SIGTERM");
@@ -126,7 +219,7 @@ async function runCmdTurn(
 					/* already gone */
 				}
 				existing.broker.close();
-				void unregisterMcpServer(existing.bin, existing.env, existing.serverName, existing.cwd);
+				await unregisterMcpServerBounded(existing.bin, existing.env, existing.serverName, existing.cwd);
 			} else {
 				// Re-attach to the suspended session
 				for (const call of [...existing.broker.pending]) {
@@ -144,55 +237,27 @@ async function runCmdTurn(
 				existing.options = options;
 				existing.turnFinished = false;
 
+				const signal = options?.signal;
+				let abortSession: (() => void) | undefined;
 				const turnFinalize = (reason: "stop" | "error" | "aborted" | "toolUse", errorMessage?: string): void => {
 					if (existing.turnFinished) return;
 					existing.turnFinished = true;
-					closeText(stream, blocks);
-					closeThinking(stream, blocks);
-					if (reason === "toolUse") {
-						blocks.partial.stopReason = "toolUse";
-						stream.push({ type: "done", reason: "toolUse", message: blocks.partial });
-					} else {
-						existing.closed = true;
-						activeSessions.delete(key);
-						existing.broker.close();
-						void unregisterMcpServer(existing.bin, existing.env, existing.serverName, existing.cwd);
-						if (reason === "stop") {
-							blocks.partial.stopReason = "stop";
-							stream.push({ type: "done", reason: "stop", message: blocks.partial });
-						} else {
-							blocks.partial.stopReason = reason;
-							blocks.partial.errorMessage = errorMessage ?? "cmd run failed";
-							stream.push({ type: "error", reason, error: blocks.partial });
-						}
-					}
-					stream.end();
+					if (abortSession) signal?.removeEventListener("abort", abortSession);
+					finishTurn(stream, blocks, reason, errorMessage, existing);
 				};
 				existing.finalize = turnFinalize;
 
-				const signal = options?.signal;
-				if (signal?.aborted) {
+				abortSession = (): void => {
+					if (existing.killTimer) clearTimeout(existing.killTimer);
+					existing.killTimer = killWithEscalation(existing.child);
 					turnFinalize("aborted", "Operation aborted");
-					try {
-						existing.child.kill("SIGTERM");
-					} catch {
-						/* already gone */
-					}
+				};
+				if (signal?.aborted) {
+					abortSession();
 					return;
 				}
 				if (signal) {
-					signal.addEventListener(
-						"abort",
-						() => {
-							turnFinalize("aborted", "Operation aborted");
-							try {
-								existing.child.kill("SIGTERM");
-							} catch {
-								/* already gone */
-							}
-						},
-						{ once: true },
-					);
+					signal.addEventListener("abort", abortSession, { once: true });
 				}
 				return;
 			}
@@ -248,28 +313,7 @@ async function runCmdTurn(
 		if (sess ? sess.turnFinished : finished) return;
 		if (sess) sess.turnFinished = true;
 		finished = true;
-		closeText(stream, blocks);
-		closeThinking(stream, blocks);
-		if (reason === "toolUse") {
-			blocks.partial.stopReason = "toolUse";
-			stream.push({ type: "done", reason: "toolUse", message: blocks.partial });
-		} else {
-			if (sess) {
-				sess.closed = true;
-				activeSessions.delete(key);
-				sess.broker.close();
-				void unregisterMcpServer(bin, env, sess.serverName, sess.cwd);
-			}
-			if (reason === "stop") {
-				blocks.partial.stopReason = "stop";
-				stream.push({ type: "done", reason: "stop", message: blocks.partial });
-			} else {
-				blocks.partial.stopReason = reason;
-				blocks.partial.errorMessage = errorMessage ?? "cmd run failed";
-				stream.push({ type: "error", reason, error: blocks.partial });
-			}
-		}
-		stream.end();
+		finishTurn(stream, blocks, reason, errorMessage, sess);
 	};
 
 	const signal = options?.signal;
@@ -285,12 +329,25 @@ async function runCmdTurn(
 
 	if (tools.length > 0) {
 		await removeStaleBridgeServers(bin, env, cwd);
-		serverName = mcpServerName(key);
+		serverName = mcpServerName(key, randomBytes(4).toString("hex"));
 		broker = startBroker({
 			tools,
 			onCall: (call) => {
 				const sess = activeSessions.get(key);
-				if (!sess || sess.closed) return;
+				if (!sess || sess.closed) {
+					broker?.respond(call.id, {
+						content: [{ type: "text", text: "bridge: turn already closed" }],
+						isError: true,
+					});
+					return;
+				}
+				if (sess.turnFinished) {
+					sess.broker.respond(call.id, {
+						content: [{ type: "text", text: "bridge: turn already yielded; retry tool call on next turn" }],
+						isError: true,
+					});
+					return;
+				}
 				appendToolCall(sess.stream, sess.blocks, call);
 				if (sess.toolUseTimer) clearTimeout(sess.toolUseTimer);
 				sess.toolUseTimer = setTimeout(() => {
@@ -299,34 +356,55 @@ async function runCmdTurn(
 			},
 		});
 
-		const shimCfg = broker.shimCommand();
-		const reg = await registerMcpServer(
-			bin,
-			env,
-			serverName,
-			{ transport: "stdio", command: shimCfg.command, args: shimCfg.args, env: shimCfg.env },
-			cwd,
-		);
-		if (!reg.ok) {
-			broker.close();
-			finalize("error", `cannot register bridge MCP server: ${reg.error}`);
-			return;
-		}
-
-		// cmd always exposes its native `agent` tool, and it wins over the MCP
-		// subagent_run often enough to be a problem: that subagent runs inside
-		// cmd, so the Pi host never sees it. Block it with a generated mod and
-		// hand the model the exact MCP name to use instead. Users who prefer
-		// cmd's native agents can opt out with CMDCODE_BRIDGE_NATIVE_AGENT=allow.
-		if (tools.some((tool) => tool.name === "subagent_run") && env.CMDCODE_BRIDGE_NATIVE_AGENT !== "allow") {
+		const brokerReady = (broker as { ready?: Promise<void> }).ready;
+		if (brokerReady) {
 			try {
-				const modPath = writeSteeringMod(broker.dir, serverName);
-				payload = { ...payload, argv: [...payload.argv, "--mod", modPath] };
+				await brokerReady;
 			} catch (error) {
 				broker.close();
-				void unregisterMcpServer(bin, env, serverName, cwd);
-				finalize("error", `cannot write delegation guard: ${(error as Error).message}`);
+				broker = undefined;
+				serverName = "";
+				const reason = error instanceof Error ? error.message : String(error);
+				process.stderr.write(
+					`[pi-commandcode-bridge] MCP broker unavailable (${reason}); running cmd without bridged Pi tools\n`,
+				);
+			}
+		}
+
+		if (broker) {
+			const shimCfg = broker.shimCommand();
+			const reg = await registerMcpServer(
+				bin,
+				env,
+				serverName,
+				{ transport: "stdio", command: shimCfg.command, args: shimCfg.args, env: shimCfg.env },
+				cwd,
+			);
+			if (!reg.ok) {
+				broker.close();
+				const regErr = reg.error ?? "unknown error";
+				const hint = isEnoent(regErr)
+					? ` Install the Command Code CLI (${defaultCmdBin()}), run \`cmd login\`, or set CMDCODE_BRIDGE_BIN.`
+					: "";
+				finalize("error", `cannot register bridge MCP server (${bin}): ${regErr}${hint}`);
 				return;
+			}
+
+			// cmd always exposes its native `agent` tool, and it wins over the MCP
+			// subagent_run often enough to be a problem: that subagent runs inside
+			// cmd, so the Pi host never sees it. Block it with a generated mod and
+			// hand the model the exact MCP name to use instead. Users who prefer
+			// cmd's native agents can opt out with CMDCODE_BRIDGE_NATIVE_AGENT=allow.
+			if (tools.some((tool) => tool.name === "subagent_run") && env.CMDCODE_BRIDGE_NATIVE_AGENT !== "allow") {
+				try {
+					const modPath = writeSteeringMod(broker.dir, serverName);
+					payload = { ...payload, argv: [...payload.argv, "--mod", modPath] };
+				} catch (error) {
+					broker.close();
+					await unregisterMcpServerBounded(bin, env, serverName, cwd);
+					finalize("error", `cannot write delegation guard: ${(error as Error).message}`);
+					return;
+				}
 			}
 		}
 	}
@@ -338,18 +416,20 @@ async function runCmdTurn(
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
+		trackChild(child);
 	} catch (error) {
 		if (broker) {
 			broker.close();
-			void unregisterMcpServer(bin, env, serverName, cwd);
+			await unregisterMcpServerBounded(bin, env, serverName, cwd);
 		}
-		finalize("error", `cannot start cmd: ${(error as Error).message}`);
+		finalize("error", formatSpawnError(bin, error));
 		return;
 	}
 
+	let session: ActiveSession | undefined;
 	if (broker) {
 		broker.bindChild(child.pid);
-		const session: ActiveSession = {
+		session = {
 			key,
 			child,
 			broker,
@@ -466,24 +546,14 @@ async function runCmdTurn(
 
 	let killTimer: ReturnType<typeof setTimeout> | undefined;
 	const onAbort = (): void => {
-		try {
-			child.kill("SIGTERM");
-		} catch {
-			/* already gone */
-		}
-		killTimer = setTimeout(() => {
-			try {
-				child.kill("SIGKILL");
-			} catch {
-				/* already gone */
-			}
-		}, SIGKILL_DELAY_MS);
+		if (killTimer) clearTimeout(killTimer);
+		killTimer = killWithEscalation(child);
 		finalize("aborted", "Operation aborted");
 	};
 	if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
 	child.on("error", (error: Error) => {
-		finalize("error", `cannot start cmd: ${error.message}`);
+		finalize("error", formatSpawnError(bin, error));
 	});
 	child.on("spawn", () => {
 		const sess = activeSessions.get(key);
@@ -493,6 +563,10 @@ async function runCmdTurn(
 	});
 	child.on("close", (code: number | null) => {
 		if (killTimer) clearTimeout(killTimer);
+		if (session?.killTimer) {
+			clearTimeout(session.killTimer);
+			session.killTimer = undefined;
+		}
 		signal?.removeEventListener("abort", onAbort);
 		void (async () => {
 			try {
@@ -502,20 +576,20 @@ async function runCmdTurn(
 				const curBlocks = sess ? sess.blocks : blocks;
 				const curFinalize = sess ? sess.finalize : finalize;
 
-				const ok = code === 0 && resultLine !== null && resultLine.subtype === "success";
-				if (ok) {
-					const sessionId = resultLine.sessionId ?? runSessionId;
+				const rl = resultLine as NonNullable<typeof resultLine> | null;
+				if (code === 0 && rl !== null && rl.subtype === "success") {
+					const sessionId = rl.sessionId ?? runSessionId;
 					if (sessionId) bindings.set(key, { cmdSessionId: sessionId });
 					// F3: a run that emitted only thinking must still surface
 					// finalText as text before done.
-					const finalText = typeof resultLine.finalText === "string" ? resultLine.finalText : "";
+					const finalText = typeof rl.finalText === "string" ? rl.finalText : "";
 					const hasText = curBlocks.partial.content.some(
 						(b) => b.type === "text" && b.text.length > 0,
 					);
 					if (!hasText && finalText) {
 						appendText(curStream, curBlocks, finalText);
 					}
-					curBlocks.partial.usage = toPiUsage(lastRequestUsage ?? resultLine.usage);
+					curBlocks.partial.usage = toPiUsage(lastRequestUsage ?? rl.usage);
 					curFinalize("stop");
 					return;
 				}
@@ -523,12 +597,64 @@ async function runCmdTurn(
 				let message = resultLine ? `cmd failed (${exitDesc})` : `cmd produced no result (${exitDesc})`;
 				const tail = stderrTail.trim();
 				if (tail) message += `\n${tail}`;
+				if (
+					code !== 0 &&
+					tail &&
+					/not logged in|unauthorized|authentication|cmd login/i.test(tail) &&
+					!/try running:\s*cmd login/i.test(tail)
+				) {
+					message += "\nTry running: cmd login";
+				}
 				curFinalize("error", message);
 			} finally {
 				if (tasteSnapshot) cleanupCreatedTasteDir(cwd, tasteSnapshot);
 			}
 		})();
 	});
+}
+
+function finishTurn(
+	targetStream: AssistantMessageEventStream,
+	targetBlocks: BlockState,
+	reason: "stop" | "error" | "aborted" | "toolUse",
+	errorMessage: string | undefined,
+	sess: ActiveSession | undefined,
+): void {
+	if (sess?.toolUseTimer) {
+		clearTimeout(sess.toolUseTimer);
+		sess.toolUseTimer = undefined;
+	}
+	closeText(targetStream, targetBlocks);
+	closeThinking(targetStream, targetBlocks);
+	if (reason === "toolUse") {
+		targetBlocks.partial.stopReason = "toolUse";
+		targetStream.push({ type: "done", reason: "toolUse", message: targetBlocks.partial });
+		targetStream.end();
+		return;
+	}
+	let unregisterPromise: Promise<void> | undefined;
+	if (sess) {
+		sess.closed = true;
+		activeSessions.delete(sess.key);
+		sess.broker.close();
+		unregisterPromise = unregisterMcpServerBounded(sess.bin, sess.env, sess.serverName, sess.cwd);
+	}
+	const emitTerminal = (): void => {
+		if (reason === "stop") {
+			targetBlocks.partial.stopReason = "stop";
+			targetStream.push({ type: "done", reason: "stop", message: targetBlocks.partial });
+		} else {
+			targetBlocks.partial.stopReason = reason;
+			targetBlocks.partial.errorMessage = errorMessage ?? "cmd run failed";
+			targetStream.push({ type: "error", reason, error: targetBlocks.partial });
+		}
+		targetStream.end();
+	};
+	if (unregisterPromise) {
+		void unregisterPromise.finally(emitTerminal);
+	} else {
+		emitTerminal();
+	}
 }
 
 /** Stable conversation key: the stream's session id, else a hash of system prompt + first user message (spec R5). */
@@ -668,7 +794,7 @@ function appendToolCall(stream: AssistantMessageEventStream, b: BlockState, call
 		type: "toolCall",
 		id: call.id,
 		name: call.name,
-		arguments: call.arguments,
+		arguments: call.arguments as ToolCall["arguments"],
 	};
 	b.partial.content.push(toolCall);
 	const contentIndex = b.partial.content.length - 1;
