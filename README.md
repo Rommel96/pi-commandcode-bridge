@@ -1,30 +1,35 @@
 # pi-commandcode-bridge
 
-A [Pi](https://pi.dev) provider that runs [Command Code](https://commandcode.ai)
-models through the **`cmd` CLI** instead of the HTTP Provider API.
+[![npm version](https://img.shields.io/npm/v/pi-commandcode-bridge)](https://www.npmjs.com/package/pi-commandcode-bridge)
+[![CI](https://github.com/Rommel96/pi-commandcode-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Rommel96/pi-commandcode-bridge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/npm/l/pi-commandcode-bridge)](https://github.com/Rommel96/pi-commandcode-bridge/blob/main/LICENSE)
 
-Pick it when your Command Code plan can run the CLI but has no API access (the Go
-plan, for example), or when you want a Command Code model to orchestrate Pi
-subagents from inside `cmd`'s own agent loop.
+Use [Command Code](https://commandcode.ai) models in [Pi](https://pi.dev) starting from the **$1 Go plan** — and scale seamlessly to **any Command Code plan** with **no API key**.
 
-- Every request is one `cmd -p` run; later turns resume the same `cmd` session.
-- Pi tools and subagent orchestration (`subagent_run`) are exposed to `cmd` via
-  an ephemeral stdio MCP shim. When called, the turn suspends with `stopReason: "toolUse"`,
-  yielding tool execution back to Pi and resuming `cmd` once the result arrives.
-- The model list and each model's supported reasoning efforts are **discovered from
-  `cmd` itself** and cached, so new models appear without a package update.
-- Pi's thinking levels map onto the efforts each model accepts (`xhigh` on a model
-  that stops at `max` becomes `max`; models without adjustable effort never get
-  `--effort`).
+Instead of the HTTP Provider API (which requires a paid API-enabled plan and an API key), `pi-commandcode-bridge` drives your signed-in **`cmd` CLI** (`cmd login`) directly and bridges Pi tools & subagents over MCP.
+
+- **Real value — starts at $1 (Go plan) and scales to any plan:** Every other Command Code provider for Pi requires Provider API access. This package works on the Go plan *and* every higher tier with the exact same setup.
+- **Zero-config simplicity:** Already ran `cmd login`? Install the package and go — no API keys, no `.env`, no static model tables. Models and supported reasoning efforts (`--effort`) are **discovered live from `cmd`** and cached for 24 h, with Pi thinking levels clamped automatically (`xhigh` → `max`, or omitted when unsupported).
+- **Hardened by default:** No API key is ever stored in or exposed to Pi. The ephemeral MCP broker uses a per-run random auth token, rejects calls from other concurrent `cmd` processes in the same project, passes tool schemas via a `0600` private temp file (never `argv`/env), cleans up sockets and empty `.commandcode/taste/` dirs, ships with **0 runtime dependencies**, and publishes with **verified npm provenance**.
+- **Seamless DX & subagent orchestration:** Every request is a `cmd -p` run that resumes the same `cmd` session across turns. Pi tools and `subagent_run` are exposed via an ephemeral stdio MCP shim so Command Code models can orchestrate native Pi subagents, while stripping `CommandCodeBot` commit co-author trailers automatically.
+
+## Quickstart
+
+```bash
+cmd login                                                                  # sign in to Command Code (once)
+pi install npm:pi-commandcode-bridge                                       # install the Pi extension
+pi --model commandcode/z-ai/glm-5.3-flash -p "Summarize this repo"         # run with any Command Code model
+```
 
 ## Why this instead of an API provider
 
 The other Command Code providers for Pi — including the official
-`@commandcode/pi-commandcode-provider` — talk to the HTTP **Provider API**. On any
-plan with API access that is the simpler choice. But the Command Code docs state
-that *"Go is the only plan without API access"*: there the key works for the CLI
-only and API providers cannot authenticate at all. This package drives the same
-CLI you are already signed in to, so it works on every plan.
+`@commandcode/pi-commandcode-provider` — talk to the HTTP **Provider API**, which
+requires an API-enabled plan and an API key. Command Code's docs note that *"Go is
+the only plan without API access"*, so API providers cannot authenticate on Go at
+all. `pi-commandcode-bridge` uses your existing `cmd login` session, so it works on
+**every plan from Go ($1) up** — and also unlocks Pi subagent orchestration inside
+`cmd`'s loop.
 
 | | This package | API-based providers |
 | --- | --- | --- |
