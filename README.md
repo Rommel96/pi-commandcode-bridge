@@ -37,7 +37,7 @@ all. `pi-commandcode-bridge` uses your existing `cmd login` session, so it works
 | Works on the Go plan | yes | no |
 | Credentials | none beyond `cmd login` | an API key |
 | Model list | discovered live from `cmd --list-models` | read from the API |
-| Agent loop | `cmd`'s own (native tools, mods, `cmd` sessions) | Pi's |
+| Agent loop | Pi's (default lean mode; opt-in `cmd` loop via `CMDCODE_BRIDGE_CMD_LOOP=1`) | Pi's |
 | Pi tools inside `cmd`'s loop | bridged over MCP, including `subagent_run` | n/a |
 
 As of this release, the other Command Code packages for Pi on npm
@@ -55,9 +55,15 @@ Three choices make the difference beyond the transport:
   tools) are bridged into `cmd` through an ephemeral stdio MCP shim, so a Command
   Code model can act as the root orchestrator of Pi subagent sessions (see Tool
   delegation).
-- **An honest trade-off.** `cmd` runs its own agent loop and ships its own system
-  prompt (about 16,600 input tokens per run); native `cmd` tool activity is shown as
-  thinking text (`[cmd tool: ...]`).
+- **Zero `cmd` overhead by default (Lean Mode).** By default,
+  `pi-commandcode-bridge` loads a tiny ephemeral `cmd` mod using Command Code's
+  official Mod API (`transformSystemPrompt` + `cmd.setActiveTools`). Pi's own
+  system prompt replaces `cmd`'s built-in system prompt, and `cmd`'s built-in
+  tool schemas are hidden so only Pi's bridged MCP tools are exposed — cutting
+  `cmd`'s ~18K input token overhead by **~98–99%** (measured: 18,185 → 35 tokens
+  without tools on `z-ai/glm-5.3-flash`) and keeping the full tool loop inside
+  Pi. Set `CMDCODE_BRIDGE_CMD_LOOP=1` if you explicitly want `cmd`'s native agent
+  loop and built-in tools.
 
 If you have API access and do not need `cmd`'s agent loop, an API-based provider is
 still the leaner fit: no extra system prompt per run and Pi drives tools directly.
@@ -161,6 +167,7 @@ them by task id.
 | Variable | Purpose |
 | --- | --- |
 | `CMDCODE_BRIDGE_BIN` | Path of the CLI (default `cmd`, `cmdc` on Windows) |
+| `CMDCODE_BRIDGE_CMD_LOOP=1` | Opt out of lean mode and restore `cmd`'s native agent loop, built-in tools, and system prompt |
 | `CMDCODE_BRIDGE_YOLO=0` | Do not pass `--yolo` to `cmd` (`--yolo` is on by default, see Limits) |
 | `CMDCODE_BRIDGE_MODELS` | Comma separated globs of ids to register, e.g. `deepseek/*,z-ai/*,gpt-6-luna` (default: all) |
 | `CMDCODE_BRIDGE_REFRESH=1` | Rediscover now instead of using the cache |
