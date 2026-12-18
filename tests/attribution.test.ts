@@ -50,20 +50,30 @@ test("attributionArgs adds the mod unless CMDCODE_BRIDGE_COMMIT_ATTRIBUTION=keep
 	expect(attributionModPath().endsWith("strip-commit-attribution.ts")).toBe(true);
 });
 
-test("argv carries the attribution mod by default and omits it with keep", async () => {
+test("argv omits attribution mod in lean mode, carries it in legacy mode, and omits it with keep", async () => {
 	const script = (id: string) => ({ script: [{ emit: runStart(id) }, { emit: resultLine(id, "ok") }] });
 	const model = testModel("deepseek/deepseek-v4.1-flash");
 
+	const sbLean = sandbox();
+	setScenario(sbLean, script("A0"));
+	await runTurn(model, "S", [userMsg("q")], { env: stubEnv(sbLean), sessionId: "attr-0" });
+	const recLean = await waitForRecord(sbLean);
+	expect(recLean.argv).not.toContain(attributionModPath());
+	expect(flagValue(recLean.argv, "--mod")?.endsWith("pi-lean-mode.ts")).toBe(true);
+
 	const sb = sandbox();
 	setScenario(sb, script("A1"));
-	await runTurn(model, "S", [userMsg("q")], { env: stubEnv(sb), sessionId: "attr-1" });
+	await runTurn(model, "S", [userMsg("q")], {
+		env: stubEnv(sb, { CMDCODE_BRIDGE_CMD_LOOP: "1" }),
+		sessionId: "attr-1",
+	});
 	const rec = await waitForRecord(sb);
 	expect(flagValue(rec.argv, "--mod")).toBe(attributionModPath());
 
 	const sb2 = sandbox();
 	setScenario(sb2, script("A2"));
 	await runTurn(model, "S", [userMsg("q")], {
-		env: stubEnv(sb2, { CMDCODE_BRIDGE_COMMIT_ATTRIBUTION: "keep" }),
+		env: stubEnv(sb2, { CMDCODE_BRIDGE_CMD_LOOP: "1", CMDCODE_BRIDGE_COMMIT_ATTRIBUTION: "keep" }),
 		sessionId: "attr-2",
 	});
 	const rec2 = await waitForRecord(sb2);

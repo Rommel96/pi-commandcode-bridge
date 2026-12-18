@@ -2,7 +2,7 @@ import { afterEach, test, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { startIpcServer } from "../src/mcp/ipc.js";
+import { startIpcServer, type IpcRouteHandler } from "../src/mcp/ipc.js";
 
 const dirs: string[] = [];
 function sandboxDir(): string {
@@ -14,7 +14,7 @@ afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const handler = () => ({ content: [{ type: "text", text: "unused" }] });
+const handler: IpcRouteHandler = () => ({ content: [{ type: "text", text: "unused" }] });
 
 test("ipc readiness rejects on a listen failure instead of crashing the process", async () => {
 	const dir = sandboxDir();

@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { normalizeContext, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import {
@@ -15,6 +15,7 @@ import {
 	userMsg,
 } from "./helpers.js";
 import { streamSimple } from "../src/provider.js";
+import { mcpServerName } from "../src/mcp/register.js";
 
 const MODEL_ID = "gpt-6-luna";
 
@@ -86,12 +87,13 @@ test("tools present: cmd tool call yields toolCall event and stopReason: 'toolUs
 
 	const argv = seenArgv[0];
 	expect(argv).toBeDefined();
-	const modPath = argv!.find((arg) => arg.endsWith("pi-delegation-guard.ts"));
+	expect(argv!.some((arg) => arg.endsWith("pi-delegation-guard.ts"))).toBe(false);
+	const modPath = argv!.find((arg) => arg.endsWith("pi-lean-mode.ts"));
 	expect(modPath).toBeDefined();
 	expect(existsSync(modPath!)).toBe(true);
 	const modSource = readFileSync(modPath!, "utf8");
-	expect(modSource).toContain("__subagent_run");
-	expect(modSource).toContain("Do not retry agent");
+	expect(modSource).toContain("transformSystemPrompt");
+	expect(modSource).toContain("mcp__pi-cmd-bridge-");
 
 	const toolStarts = events.filter((e) => e.type === "toolcall_start");
 	const toolEnds = events.filter((e) => e.type === "toolcall_end");
@@ -146,13 +148,13 @@ test("tools present: cmd tool call yields toolCall event and stopReason: 'toolUs
 	expect(fullText).toContain("Finished delegation.");
 });
 
-test("CMDCODE_BRIDGE_NATIVE_AGENT=allow keeps cmd's native agent tool", async () => {
+test("legacy mode (CMDCODE_BRIDGE_CMD_LOOP=1) passes pi-delegation-guard.ts and CMDCODE_BRIDGE_NATIVE_AGENT=allow omits it", async () => {
 	const sb = sandbox();
 	setScenario(sb, {
 		script: [
 			{ emit_argv: true },
-			{ emit: runStart("S-NATIVE") },
-			{ emit: resultLine("S-NATIVE", "ok") },
+			{ emit: runStart("S-LEGACY-GUARD") },
+			{ emit: resultLine("S-LEGACY-GUARD", "ok") },
 		],
 	});
 
@@ -162,17 +164,53 @@ test("CMDCODE_BRIDGE_NATIVE_AGENT=allow keeps cmd's native agent tool", async ()
 		tools: [SUBAGENT_TOOL],
 	});
 	const seenArgv: string[][] = [];
+	let guardSource: string | undefined;
 	const events = await collectEvents(
 		streamSimple(testModel(MODEL_ID), context, {
-			env: stubEnv(sb, { CMDCODE_BRIDGE_NATIVE_AGENT: "allow" }),
-			sessionId: "native-agent-allow",
-			onProviderStreamEvent: captureArgv(seenArgv),
+			env: stubEnv(sb, { CMDCODE_BRIDGE_CMD_LOOP: "1" }),
+			sessionId: "legacy-guard",
+			onProviderStreamEvent: async (data) => {
+				await captureArgv(seenArgv)(data);
+				const event = (data as { event?: { type?: string; argv?: string[] } })?.event;
+				if (event?.type === "stub_argv" && Array.isArray(event.argv)) {
+					const guardPath = event.argv.find((arg) => arg.endsWith("pi-delegation-guard.ts"));
+					if (guardPath && existsSync(guardPath)) {
+						guardSource = readFileSync(guardPath, "utf8");
+					}
+				}
+			},
 		}),
 	);
 
 	expect(events.some((e) => e.type === "done")).toBe(true);
 	expect(seenArgv).toHaveLength(1);
-	expect(seenArgv[0]!.some((arg) => arg.endsWith("pi-delegation-guard.ts"))).toBe(false);
+	const guardPath = seenArgv[0]!.find((arg) => arg.endsWith("pi-delegation-guard.ts"));
+	expect(guardPath).toBeDefined();
+	expect(seenArgv[0]!.some((arg) => arg.endsWith("pi-lean-mode.ts"))).toBe(false);
+	expect(guardSource).toContain("__subagent_run");
+	expect(guardSource).toContain("Do not retry agent");
+
+	const sb2 = sandbox();
+	setScenario(sb2, {
+		script: [
+			{ emit_argv: true },
+			{ emit: runStart("S-NATIVE") },
+			{ emit: resultLine("S-NATIVE", "ok") },
+		],
+	});
+
+	const seenArgv2: string[][] = [];
+	const events2 = await collectEvents(
+		streamSimple(testModel(MODEL_ID), context, {
+			env: stubEnv(sb2, { CMDCODE_BRIDGE_CMD_LOOP: "1", CMDCODE_BRIDGE_NATIVE_AGENT: "allow" }),
+			sessionId: "native-agent-allow",
+			onProviderStreamEvent: captureArgv(seenArgv2),
+		}),
+	);
+
+	expect(events2.some((e) => e.type === "done")).toBe(true);
+	expect(seenArgv2).toHaveLength(1);
+	expect(seenArgv2[0]!.some((arg) => arg.endsWith("pi-delegation-guard.ts"))).toBe(false);
 });
 
 test("runs without subagent_run do not add the guard mod", async () => {
@@ -406,4 +444,80 @@ test("superseded turn: new user message without toolResult restarts cleanly", as
 		? done2.message.content.filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text").map((b) => b.text).join("")
 		: "";
 	expect(text).toContain("Fresh response");
+});
+
+test("superseded turn awaits cleanup and uses a distinct server name", async () => {
+	const sb = sandbox();
+	const mcpDir = path.join(sb.dir, "mcp-servers");
+	setScenario(sb, {
+		script: [
+			{ emit: runStart("S-SUP-1") },
+			{
+				call_mcp: {
+					serverPrefix: "pi-cmd-bridge-",
+					tool: "subagent_run",
+					args: { task: "initial" },
+				},
+			},
+			{ hang: true },
+		],
+	});
+
+	const context = normalizeContext({
+		systemPrompt: "Orchestrator",
+		messages: [userMsg("first task")],
+		tools: [SUBAGENT_TOOL],
+	});
+
+	let turn1Servers: string[] = [];
+	const events1 = await collectEvents(
+		streamSimple(testModel(MODEL_ID), context, {
+			env: stubEnv(sb),
+			sessionId: "supersede-cleanup-session",
+			onProviderStreamEvent: async (data) => {
+				const ev = (data as { event?: { type?: string } })?.event;
+				if (ev?.type === "run_start" && existsSync(mcpDir)) {
+					turn1Servers = readdirSync(mcpDir);
+				}
+			},
+		}),
+	);
+	expect(events1.some((e) => e.type === "done" && e.reason === "toolUse")).toBe(true);
+	expect(turn1Servers).toHaveLength(1);
+
+	setScenario(sb, {
+		script: [
+			{ emit: runStart("S-SUP-2") },
+			{ emit: textDelta("Second run") },
+			{ emit: resultLine("S-SUP-2", "Second run") },
+		],
+	});
+
+	let turn2Servers: string[] = [];
+	const freshContext = normalizeContext({
+		systemPrompt: "Orchestrator",
+		messages: [userMsg("supersede")],
+		tools: [SUBAGENT_TOOL],
+	});
+
+	const events2 = await collectEvents(
+		streamSimple(testModel(MODEL_ID), freshContext, {
+			env: stubEnv(sb),
+			sessionId: "supersede-cleanup-session",
+			onProviderStreamEvent: async (data) => {
+				const ev = (data as { event?: { type?: string } })?.event;
+				if (ev?.type === "run_start" && existsSync(mcpDir)) {
+					turn2Servers = readdirSync(mcpDir);
+				}
+			},
+		}),
+	);
+	expect(events2.some((e) => e.type === "done" && e.reason === "stop")).toBe(true);
+	// Turn 1's server was unregistered before turn 2 started.
+	expect(turn2Servers).toHaveLength(1);
+	if (mcpServerName("k", "a") !== mcpServerName("k", "b")) {
+		expect(turn2Servers[0]).not.toBe(turn1Servers[0]);
+	}
+	// Clean completion awaited unregisterMcpServer before stream.end().
+	expect(existsSync(mcpDir) ? readdirSync(mcpDir) : []).toHaveLength(0);
 });

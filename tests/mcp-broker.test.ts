@@ -77,9 +77,14 @@ class RawShim {
 	}
 }
 
-test("broker exposes shim spawn args with the tool definitions base64-encoded", () => {
+function readBrokerToken(broker: ReturnType<typeof startBroker>): string {
+	return readFileSync(broker.shimCommand().env.PICC_SHIM_TOKEN_FILE as string, "utf8").trim();
+}
+
+test("broker exposes shim spawn args with the tool definitions and token file (0600)", async () => {
 	const broker = startBroker({ tools: TOOLS, onCall: () => {} });
 	try {
+		await broker.ready;
 		const { command, args, env } = broker.shimCommand();
 		expect(command).toBe(shimRuntime());
 		expect(args).toEqual([shimPath()]);
@@ -90,6 +95,10 @@ test("broker exposes shim spawn args with the tool definitions base64-encoded", 
 		expect(env.PICC_BRIDGE_CHILD).toBeUndefined();
 		const socketPath = env.PICC_SHIM_SOCKET;
 		expect(typeof socketPath).toBe("string");
+		expect(env.PICC_SHIM_TOKEN).toBeUndefined();
+		expect(typeof env.PICC_SHIM_TOKEN_FILE).toBe("string");
+		expect(statSync(env.PICC_SHIM_TOKEN_FILE as string).mode & 0o777).toBe(0o600);
+		expect(readFileSync(env.PICC_SHIM_TOKEN_FILE as string, "utf8").trim().length).toBeGreaterThanOrEqual(32);
 		const decoded = JSON.parse(readFileSync(env.PICC_SHIM_TOOLS_FILE as string, "utf8"));
 		expect(statSync(env.PICC_SHIM_TOOLS_FILE as string).mode & 0o777).toBe(0o600);
 		expect(decoded).toEqual([
@@ -113,7 +122,7 @@ test("broker parks calls, de-mangles the MCP tool name and resolves via respond"
 	const seen: BrokerCall[] = [];
 	const broker = startBroker({ tools: TOOLS, onCall: (call) => seen.push(call) });
 	const socketPath = broker.socketPath;
-	const shim = new RawShim(socketPath, broker.shimCommand().env.PICC_SHIM_TOKEN, broker.childNonce);
+	const shim = new RawShim(socketPath, readBrokerToken(broker), broker.childNonce);
 	try {
 		await new Promise((r) => setTimeout(r, 60));
 		shim.call("mcp__pi-cmd-bridge-abc123__subagent_run", { task: "delegate this" });
@@ -144,7 +153,7 @@ test("broker parks calls, de-mangles the MCP tool name and resolves via respond"
 test("broker rejects every parked call on rejectAll", async () => {
 	const seen: BrokerCall[] = [];
 	const broker = startBroker({ tools: TOOLS, onCall: (call) => seen.push(call) });
-	const token = broker.shimCommand().env.PICC_SHIM_TOKEN;
+	const token = readBrokerToken(broker);
 	const shim = new RawShim(broker.socketPath, token, broker.childNonce);
 	try {
 		await new Promise((r) => setTimeout(r, 60));
@@ -186,7 +195,7 @@ test("a completed broker cannot reach out: respond is a no-op after close", asyn
 });
 
 function shimClosed(broker: ReturnType<typeof startBroker>): void {
-	const shim = new RawShim(broker.socketPath, broker.shimCommand().env.PICC_SHIM_TOKEN, broker.childNonce);
+	const shim = new RawShim(broker.socketPath, readBrokerToken(broker), broker.childNonce);
 	shim.close();
 	broker.close();
 }

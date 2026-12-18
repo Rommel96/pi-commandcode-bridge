@@ -133,7 +133,8 @@ test("the child nonce reaches the spawned cmd env but never the MCP registration
 	expect(files).toHaveLength(1);
 	const config = JSON.parse(readFileSync(path.join(mcpDir, files[0]!), "utf8"));
 	expect(config.env.PICC_BRIDGE_CHILD).toBeUndefined();
-	expect(typeof config.env.PICC_SHIM_TOKEN).toBe("string");
+	expect(config.env.PICC_SHIM_TOKEN).toBeUndefined();
+	expect(typeof config.env.PICC_SHIM_TOKEN_FILE).toBe("string");
 
 	// Turn 2 settles the parked call and tears the session down.
 	const call = done.message.content.find((block) => block.type === "toolCall");

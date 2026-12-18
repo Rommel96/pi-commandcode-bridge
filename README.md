@@ -1,30 +1,35 @@
 # pi-commandcode-bridge
 
-A [Pi](https://pi.dev) provider that runs [Command Code](https://commandcode.ai)
-models through the **`cmd` CLI** instead of the HTTP Provider API.
+[![npm version](https://img.shields.io/npm/v/pi-commandcode-bridge)](https://www.npmjs.com/package/pi-commandcode-bridge)
+[![CI](https://github.com/Rommel96/pi-commandcode-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Rommel96/pi-commandcode-bridge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/npm/l/pi-commandcode-bridge)](https://github.com/Rommel96/pi-commandcode-bridge/blob/main/LICENSE)
 
-Pick it when your Command Code plan can run the CLI but has no API access (the Go
-plan, for example), or when you want a Command Code model to orchestrate Pi
-subagents from inside `cmd`'s own agent loop.
+Use [Command Code](https://commandcode.ai) models in [Pi](https://pi.dev) starting from the **$1 Go plan** — and scale seamlessly to **any Command Code plan** with **no API key**.
 
-- Every request is one `cmd -p` run; later turns resume the same `cmd` session.
-- Pi tools and subagent orchestration (`subagent_run`) are exposed to `cmd` via
-  an ephemeral stdio MCP shim. When called, the turn suspends with `stopReason: "toolUse"`,
-  yielding tool execution back to Pi and resuming `cmd` once the result arrives.
-- The model list and each model's supported reasoning efforts are **discovered from
-  `cmd` itself** and cached, so new models appear without a package update.
-- Pi's thinking levels map onto the efforts each model accepts (`xhigh` on a model
-  that stops at `max` becomes `max`; models without adjustable effort never get
-  `--effort`).
+Instead of the HTTP Provider API (which requires a paid API-enabled plan and an API key), `pi-commandcode-bridge` drives your signed-in **`cmd` CLI** (`cmd login`) directly and bridges Pi tools & subagents over MCP.
+
+- **Real value — starts at $1 (Go plan) and scales to any plan:** Every other Command Code provider for Pi requires Provider API access. This package works on the Go plan *and* every higher tier with the exact same setup.
+- **Zero-config simplicity:** Already ran `cmd login`? Install the package and go — no API keys, no `.env`, no static model tables. Models and supported reasoning efforts (`--effort`) are **discovered live from `cmd`** and cached for 24 h, with Pi thinking levels clamped automatically (`xhigh` → `max`, or omitted when unsupported).
+- **Hardened by default:** No API key is ever stored in or exposed to Pi. The ephemeral MCP broker uses a per-run random auth token, rejects calls from other concurrent `cmd` processes in the same project, passes tool schemas via a `0600` private temp file (never `argv`/env), cleans up sockets and empty `.commandcode/taste/` dirs, ships with **0 runtime dependencies**, and publishes with **verified npm provenance**.
+- **Seamless DX & subagent orchestration:** Every request is a `cmd -p` run that resumes the same `cmd` session across turns. Pi tools and `subagent_run` are exposed via an ephemeral stdio MCP shim so Command Code models can orchestrate native Pi subagents, while stripping `CommandCodeBot` commit co-author trailers automatically.
+
+## Quickstart
+
+```bash
+cmd login                                                                  # sign in to Command Code (once)
+pi install npm:pi-commandcode-bridge                                       # install the Pi extension
+pi --model commandcode/z-ai/glm-5.3-flash -p "Summarize this repo"         # run with any Command Code model
+```
 
 ## Why this instead of an API provider
 
 The other Command Code providers for Pi — including the official
-`@commandcode/pi-commandcode-provider` — talk to the HTTP **Provider API**. On any
-plan with API access that is the simpler choice. But the Command Code docs state
-that *"Go is the only plan without API access"*: there the key works for the CLI
-only and API providers cannot authenticate at all. This package drives the same
-CLI you are already signed in to, so it works on every plan.
+`@commandcode/pi-commandcode-provider` — talk to the HTTP **Provider API**, which
+requires an API-enabled plan and an API key. Command Code's docs note that *"Go is
+the only plan without API access"*, so API providers cannot authenticate on Go at
+all. `pi-commandcode-bridge` uses your existing `cmd login` session, so it works on
+**every plan from Go ($1) up** — and also unlocks Pi subagent orchestration inside
+`cmd`'s loop.
 
 | | This package | API-based providers |
 | --- | --- | --- |
@@ -32,7 +37,7 @@ CLI you are already signed in to, so it works on every plan.
 | Works on the Go plan | yes | no |
 | Credentials | none beyond `cmd login` | an API key |
 | Model list | discovered live from `cmd --list-models` | read from the API |
-| Agent loop | `cmd`'s own (native tools, mods, `cmd` sessions) | Pi's |
+| Agent loop | Pi's (default lean mode; opt-in `cmd` loop via `CMDCODE_BRIDGE_CMD_LOOP=1`) | Pi's |
 | Pi tools inside `cmd`'s loop | bridged over MCP, including `subagent_run` | n/a |
 
 As of this release, the other Command Code packages for Pi on npm
@@ -50,9 +55,15 @@ Three choices make the difference beyond the transport:
   tools) are bridged into `cmd` through an ephemeral stdio MCP shim, so a Command
   Code model can act as the root orchestrator of Pi subagent sessions (see Tool
   delegation).
-- **An honest trade-off.** `cmd` runs its own agent loop and ships its own system
-  prompt (about 16,600 input tokens per run); native `cmd` tool activity is shown as
-  thinking text (`[cmd tool: ...]`).
+- **Zero `cmd` overhead by default (Lean Mode).** By default,
+  `pi-commandcode-bridge` loads a tiny ephemeral `cmd` mod using Command Code's
+  official Mod API (`transformSystemPrompt` + `cmd.setActiveTools`). Pi's own
+  system prompt replaces `cmd`'s built-in system prompt, and `cmd`'s built-in
+  tool schemas are hidden so only Pi's bridged MCP tools are exposed — cutting
+  `cmd`'s ~18K input token overhead by **~98–99%** (measured: 18,185 → 35 tokens
+  without tools on `z-ai/glm-5.3-flash`) and keeping the full tool loop inside
+  Pi. Set `CMDCODE_BRIDGE_CMD_LOOP=1` if you explicitly want `cmd`'s native agent
+  loop and built-in tools.
 
 If you have API access and do not need `cmd`'s agent loop, an API-based provider is
 still the leaner fit: no extra system prompt per run and Pi drives tools directly.
@@ -67,8 +78,8 @@ still the leaner fit: no extra system prompt per run and Pi drives tools directl
 ## Install
 
 ```bash
+pi install npm:pi-commandcode-bridge                     # recommended (npm)
 pi install git:github.com/Rommel96/pi-commandcode-bridge # straight from GitHub, no clone needed
-pi install npm:pi-commandcode-bridge
 pi install /path/to/pi-commandcode-bridge                # from a checkout
 ```
 
@@ -159,6 +170,7 @@ them by task id.
 | Variable | Purpose |
 | --- | --- |
 | `CMDCODE_BRIDGE_BIN` | Path of the CLI (default `cmd`, `cmdc` on Windows). A `.js`/`.mjs`/`.cjs` entry script, or a script with a Node shebang, is run with Node |
+| `CMDCODE_BRIDGE_CMD_LOOP=1` | Opt out of lean mode and restore `cmd`'s native agent loop, built-in tools, and system prompt |
 | `CMDCODE_BRIDGE_YOLO=0` | Do not pass `--yolo` to `cmd` (`--yolo` is on by default, see Limits) |
 | `CMDCODE_BRIDGE_MODELS` | Comma separated globs of ids to register, e.g. `deepseek/*,z-ai/*,gpt-6-luna` (default: all) |
 | `CMDCODE_BRIDGE_REFRESH=1` | Rediscover now instead of using the cache |
@@ -166,6 +178,7 @@ them by task id.
 | `CMDCODE_BRIDGE_CACHE_TTL_HOURS` | Cache lifetime (default 24) |
 | `CMDCODE_BRIDGE_CMD_SKILLS=1` | Let `cmd` discover and list its own skills (skipped by default with `--no-skills`, see Repeated context) |
 | `CMDCODE_BRIDGE_COMMIT_ATTRIBUTION=keep` | Keep the `Co-authored-by: CommandCodeBot` commit trailer that `cmd` injects (removed by default, see Commit attribution) |
+| `CMDCODE_BRIDGE_KEEP_TASTE_DIR=1` | Keep the empty `.commandcode/taste/taste.md` created by `cmd` in repos that had no `.commandcode/` |
 | `CMDCODE_BRIDGE_NATIVE_AGENT=allow` | Keep `cmd`'s built-in `agent` tool instead of redirecting delegation to Pi's `subagent_run` |
 | `CMDCODE_BRIDGE_SHIM_RUNTIME` | Node-compatible runtime used to spawn the MCP shim (default `node`) |
 | `CMDCODE_BRIDGE_BROKER_ENDPOINT` | Endpoint the broker listens on, overriding the default (unix socket in a private `0700` temp dir; `\\.\pipe\pi-cmd-bridge-<id>` on Windows). Meant for troubleshooting and tests, for example to force a broker failure and check the fallback. Point it only at a path in a directory you own: the per-run token and child nonce still authenticate calls, but the endpoint no longer gets the private directory's protection |
@@ -194,11 +207,15 @@ tokens, and the saving repeats on every internal request of a run. Skills passed
 `cmd --skill` still load. Set `CMDCODE_BRIDGE_CMD_SKILLS=1` to keep `cmd`'s catalog.
 
 `cmd` also runs a taste-learning request after every run (one extra model request
-that grows with the conversation). It has no per-run switch, and `cmd --config`
-saves settings globally, so the bridge leaves it alone. To turn it off yourself, set
-`"tasteLearning": false` in `~/.commandcode/config.json` (or in a project's
-`.commandcode/settings.local.json`). The `<taste_guidance>` part of `cmd`'s system
-prompt stays either way.
+that grows with the conversation) and initializes `.commandcode/taste/taste.md` in
+the working directory. For repos that had no pre-existing `.commandcode/`, the
+bridge automatically removes the created `.commandcode/taste/taste.md` (only if
+empty) and empty parent directories when `cmd` exits; set
+`CMDCODE_BRIDGE_KEEP_TASTE_DIR=1` to keep it. Because `cmd` has no per-run switch
+and `cmd --config` saves settings globally, setting `"tasteLearning": false` in
+`~/.commandcode/config.json` (or in a project's `.commandcode/settings.local.json`)
+is still recommended to avoid the extra taste-learning request at the end of each
+run. The `<taste_guidance>` part of `cmd`'s system prompt stays either way.
 
 ## How a request runs
 

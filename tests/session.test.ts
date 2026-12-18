@@ -1,4 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { test, expect } from "bun:test";
+import { SYSTEM_PROMPT_FILE } from "../src/lean-mod.js";
 import {
 	assistantMsg,
 	flagValue,
@@ -16,16 +19,54 @@ import {
 
 const MODEL_ID = "gpt-6-luna";
 
-test("first request sends the system prompt, the prior transcript and the latest user message, with no --resume", async () => {
+test("first request in lean mode writes system prompt to system-prompt.txt and omits it from stdin", async () => {
 	const sb = sandbox();
 	setScenario(sb, {
-		script: [{ emit: runStart("cmd-1") }, { emit: resultLine("cmd-1", "answer") }],
+		script: [{ emit_argv: true }, { emit: runStart("cmd-1") }, { emit: resultLine("cmd-1", "answer") }],
+	});
+	let capturedSystemPrompt: string | undefined;
+	let modDir: string | undefined;
+	await runTurn(
+		testModel(MODEL_ID),
+		"SYSTEM PROMPT TEXT",
+		[userMsg("turn zero question"), assistantMsg("turn zero answer"), userMsg("latest question")],
+		{
+			env: stubEnv(sb),
+			sessionId: "conv-a",
+			onProviderStreamEvent: async (data) => {
+				const event = (data as { event?: { type?: string; argv?: string[] } })?.event;
+				if (event?.type === "stub_argv" && Array.isArray(event.argv)) {
+					const modPath = flagValue(event.argv, "--mod");
+					if (modPath) {
+						modDir = path.dirname(modPath);
+						capturedSystemPrompt = readFileSync(path.join(modDir, SYSTEM_PROMPT_FILE), "utf8");
+					}
+				}
+			},
+		},
+	);
+	const rec = await waitForRecord(sb);
+	expect(rec.argv).not.toContain("--resume");
+	expect(capturedSystemPrompt).toBe("SYSTEM PROMPT TEXT");
+	expect(modDir).toBeDefined();
+	expect(existsSync(modDir!)).toBe(false);
+	const prompt = rec.stdin;
+	expect(prompt).not.toContain("SYSTEM PROMPT TEXT");
+	expect(prompt).toContain("turn zero question");
+	expect(prompt).toContain("turn zero answer");
+	expect(prompt).toContain("latest question");
+});
+
+test("first request in legacy mode (CMDCODE_BRIDGE_CMD_LOOP=1) sends the system prompt in stdin", async () => {
+	const sb = sandbox();
+	setScenario(sb, {
+		script: [{ emit: runStart("cmd-legacy-1") }, { emit: resultLine("cmd-legacy-1", "answer") }],
 	});
 	await runTurn(
 		testModel(MODEL_ID),
 		"SYSTEM PROMPT TEXT",
 		[userMsg("turn zero question"), assistantMsg("turn zero answer"), userMsg("latest question")],
-		{ env: stubEnv(sb), sessionId: "conv-a" },
+		{ env: stubEnv(sb, { CMDCODE_BRIDGE_CMD_LOOP: "1" }), sessionId: "conv-a-legacy" },
 	);
 	const rec = await waitForRecord(sb);
 	expect(rec.argv).not.toContain("--resume");

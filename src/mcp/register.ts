@@ -22,6 +22,8 @@ export interface StdioServerConfig {
 	command: string;
 	args: string[];
 	env?: Record<string, string>;
+	/** Path to a private (0600) token file, exposed to the shim via PICC_SHIM_TOKEN_FILE. */
+	tokenFile?: string;
 }
 
 interface CliResult {
@@ -74,8 +76,9 @@ function runCli(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: string
  * to the owning Pi process. The pid lets other sessions tell a live entry from
  * a crashed leftover without touching it.
  */
-export function mcpServerName(base: string): string {
-	const digest = createHash("sha256").update(base).digest("hex").slice(0, 8);
+export function mcpServerName(base: string, nonce?: string): string {
+	const input = nonce !== undefined ? `${base}\0${nonce}` : base;
+	const digest = createHash("sha256").update(input).digest("hex").slice(0, 8);
 	return `${MCP_NAME_PREFIX}${process.pid}-${digest}`;
 }
 
@@ -95,6 +98,19 @@ function isAlive(pid: number): boolean {
 	}
 }
 
+function serializeServerConfig(server: StdioServerConfig): string {
+	const { tokenFile, env, ...rest } = server;
+	let nextEnv = env;
+	if (env && "PICC_SHIM_TOKEN" in env) {
+		const { PICC_SHIM_TOKEN: _omitted, ...cleaned } = env;
+		nextEnv = cleaned;
+	}
+	if (tokenFile) {
+		nextEnv = { ...nextEnv, PICC_SHIM_TOKEN_FILE: tokenFile };
+	}
+	return JSON.stringify(nextEnv !== undefined ? { ...rest, env: nextEnv } : rest);
+}
+
 /**
  * Persist the shim as a local-scope MCP server. `add-json` overwrites an
  * existing entry, so re-registering after a restart self-heals.
@@ -106,7 +122,7 @@ export async function registerMcpServer(
 	server: StdioServerConfig,
 	cwd: string,
 ): Promise<{ ok: boolean; error?: string }> {
-	const json = JSON.stringify(server);
+	const json = serializeServerConfig(server);
 	const result = await runCli(bin, ["mcp", "add-json", name, json, "-s", "local"], env, cwd, 30_000);
 	if (result.code === 0) return { ok: true };
 	return { ok: false, error: result.output.trim() || `cmd mcp add-json exited ${result.code}` };

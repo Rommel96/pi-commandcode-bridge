@@ -64,6 +64,7 @@ export function toolDefs(
 }
 
 const FRAME_LIMIT = 1024 * 1024;
+const INBOUND_FRAME_LIMIT = 4 * 1024 * 1024;
 
 function isPipeEndpoint(path: string): boolean {
 	return path.startsWith("\\\\");
@@ -99,6 +100,11 @@ export function startIpcServer(path: string, handler: IpcRouteHandler, options: 
 		let buffer = "";
 		conn.setEncoding("utf8");
 		conn.on("data", (chunk: string) => {
+			if (buffer.length + chunk.length > INBOUND_FRAME_LIMIT) {
+				buffer = "";
+				conn.destroy();
+				return;
+			}
 			buffer += chunk;
 			let idx = buffer.indexOf("\n");
 			while (idx >= 0) {

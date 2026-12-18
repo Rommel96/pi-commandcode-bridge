@@ -36,6 +36,7 @@ export interface StubStep {
 	raw?: string;
 	stderr?: string;
 	hang?: boolean;
+	[key: string]: unknown;
 }
 
 export interface StubScenario {

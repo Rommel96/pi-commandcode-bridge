@@ -8,7 +8,7 @@
  * one into a Pi `toolCall` block and ends the turn with `stopReason: "toolUse"`.
  */
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,9 +56,9 @@ export interface Broker {
 	readonly socketPath: string;
 	/** Per-run secret the spawned `cmd` child inherits as `PICC_BRIDGE_CHILD`. */
 	readonly childNonce: string;
-	/** Resolves once the endpoint accepts connections; rejects on a listen error. */
+	/** Resolves once the underlying IPC server is listening; rejects on bind failure. */
 	readonly ready: Promise<void>;
-	/** Command, args and env for the MCP stdio config; env points at the socket and the tools file. */
+	/** Command, args and env for the MCP stdio config; env points at the socket, tools file, and token file. */
 	shimCommand(): { command: string; args: string[]; env: Record<string, string> };
 	/** Settle one parked call. No-op for unknown ids. */
 	respond(id: string, result: IpcBrokerResult): void;
@@ -105,20 +105,45 @@ export function brokerEndpoint(
 	return path.join(dir, "broker.sock");
 }
 
+const activeBrokers = new Set<Broker>();
+let cleanupHooksRegistered = false;
+
+function cleanupActiveBrokers(): void {
+	for (const broker of [...activeBrokers]) {
+		try {
+			broker.close();
+		} catch {
+			/* best effort cleanup */
+		}
+	}
+}
+
+function ensureCleanupHooks(): void {
+	if (cleanupHooksRegistered) return;
+	cleanupHooksRegistered = true;
+	process.once("exit", cleanupActiveBrokers);
+	process.once("SIGINT", cleanupActiveBrokers);
+	process.once("SIGTERM", cleanupActiveBrokers);
+}
+
 /** Create the broker for one run: temp dir (0700) + ipc server + shim argv. */
 export function startBroker(options: BrokerOptions): Broker {
 	const { tools, onCall } = options;
 	const platform = options.platform ?? process.platform;
-	const dir = mkdtempSync(path.join(tmpdir(), "pi-cmd-bridge-"), { mode: 0o700 });
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-cmd-bridge-"));
+	chmodSync(dir, 0o700);
 	const socketPath = options.endpoint ?? brokerEndpoint(dir, platform);
 	/** broker call id -> ipc frame id. */
 	const ids = new Map<string, string>();
 	/** Parked calls in arrival order (id lookups included). */
 	const pending: BrokerCall[] = [];
-	/** Per-run secret the shim must send with every frame. */
+	/** Per-run secret the shim must send with every frame, stored in a 0600 file. */
 	const token = randomBytes(32).toString("base64url");
 	/** Per-run secret only the spawned `cmd` child inherits. */
 	const childNonce = randomBytes(24).toString("base64url");
+	const tokenFile = path.join(dir, "token");
+	writeFileSync(tokenFile, token, { mode: 0o600 });
+	let closed = false;
 
 	const ipcServer: IpcServer = startIpcServer(socketPath, (call) => {
 		if (call.child !== childNonce) {
@@ -136,26 +161,43 @@ export function startBroker(options: BrokerOptions): Broker {
 		return new Promise<IpcBrokerResult>(() => {});
 	}, { token });
 
-	const ready = ipcServer.ready;
-	// Failures are surfaced by `ready` (openBroker) without becoming unhandled.
+	const close = (): void => {
+		if (closed) return;
+		closed = true;
+		activeBrokers.delete(broker);
+		ids.clear();
+		pending.length = 0;
+		ipcServer.close();
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			/* best effort cleanup */
+		}
+	};
+
+	const ready = ipcServer.ready.catch((err) => {
+		close();
+		throw err;
+	});
+	// Prevent unhandledRejection when callers do not await `broker.ready`.
 	ready.catch(() => {});
 
-	return {
+	const broker: Broker = {
 		pending,
 		dir,
 		socketPath,
 		childNonce,
 		ready,
 		shimCommand: () => {
-			// Schemas go through a private file, not env: Linux caps each env/argv
-			// string at 128 KiB, and this config also travels as one
-			// `cmd mcp add-json` argument.
+			// Schemas and auth token go through private 0600 files, not env/argv:
+			// Linux caps each env/argv string at 128 KiB, and this config also
+			// travels as one `cmd mcp add-json` argument / persisted `mcp.json`.
 			const toolsFile = path.join(dir, "tools.json");
 			writeFileSync(toolsFile, JSON.stringify(toolDefs(tools)), { mode: 0o600 });
 			return {
 				command: options.runtime ?? shimRuntime(),
 				args: [shimPath()],
-				env: { PICC_SHIM_SOCKET: socketPath, PICC_SHIM_TOOLS_FILE: toolsFile, PICC_SHIM_TOKEN: token },
+				env: { PICC_SHIM_SOCKET: socketPath, PICC_SHIM_TOOLS_FILE: toolsFile, PICC_SHIM_TOKEN_FILE: tokenFile },
 			};
 		},
 		respond: (id, result: IpcBrokerResult) => {
@@ -174,17 +216,12 @@ export function startBroker(options: BrokerOptions): Broker {
 			}
 			pending.length = 0;
 		},
-		close: () => {
-			ids.clear();
-			pending.length = 0;
-			ipcServer.close();
-			try {
-				rmSync(dir, { recursive: true, force: true });
-			} catch {
-				/* best effort cleanup */
-			}
-		},
+		close,
 	};
+
+	activeBrokers.add(broker);
+	ensureCleanupHooks();
+	return broker;
 }
 
 /**
