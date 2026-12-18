@@ -14,6 +14,12 @@ import {
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
+import {
+	createLeanTempDir,
+	isLeanMode,
+	removeLeanTempDir,
+	writeLeanMod,
+} from "./lean-mod.js";
 import { attributionArgs } from "./attribution.js";
 import { defaultCmdBin, resolveBin } from "./bin.js";
 import { specFor, toCmdEffort } from "./models.js";
@@ -270,10 +276,13 @@ async function runCmdTurn(
 	const bound = bindings.get(key);
 	const spec = specFor(model.id);
 	const effort = toCmdEffort(options?.reasoning, spec?.efforts ?? []);
+	const env = childEnv(options);
+	const leanMode = isLeanMode(env);
+	const bin = resolveBin(env);
 	const prompt = bound
 		? buildDeltaPrompt(context.messages)
 		: buildInitialPrompt(
-				getCurrentSystemPrompt(context.messages),
+				leanMode ? "" : getCurrentSystemPrompt(context.messages),
 				priorMessages(context.messages),
 				latestUserText(context.messages),
 			);
@@ -284,18 +293,18 @@ async function runCmdTurn(
 		"json",
 		"--skip-onboarding",
 		"--trust",
+		"--no-plugins",
+		"--no-auto-update",
 		"-m",
 		model.id,
 		...(effort ? ["--effort", effort] : []),
 		...(bound ? ["--resume", bound.cmdSessionId] : []),
 	];
 
-	const env = childEnv(options);
-	const bin = resolveBin(env);
 	// On by default so print mode can run tools; CMDCODE_BRIDGE_YOLO=0 opts out.
 	if (env.CMDCODE_BRIDGE_YOLO !== "0") argv.push("--yolo");
-	// Strips cmd's injected "Co-authored-by: CommandCodeBot" commit trailer.
-	argv.push(...attributionArgs(env));
+	// In legacy mode, strip cmd's injected "Co-authored-by: CommandCodeBot" commit trailer.
+	if (!leanMode) argv.push(...attributionArgs(env));
 	// Pi already hands cmd its own skills in the system prompt; cmd's catalog
 	// repeats ~6K tokens per request. CMDCODE_BRIDGE_CMD_SKILLS=1 keeps it.
 	if (env.CMDCODE_BRIDGE_CMD_SKILLS !== "1") argv.push("--no-skills");
@@ -308,11 +317,17 @@ async function runCmdTurn(
 		}
 	}
 
+	let leanTempDir: string | undefined;
+
 	const finalize = (reason: "stop" | "error" | "aborted" | "toolUse", errorMessage?: string): void => {
 		const sess = activeSessions.get(key);
 		if (sess ? sess.turnFinished : finished) return;
 		if (sess) sess.turnFinished = true;
 		finished = true;
+		if (leanTempDir) {
+			removeLeanTempDir(leanTempDir);
+			leanTempDir = undefined;
+		}
 		finishTurn(stream, blocks, reason, errorMessage, sess);
 	};
 
@@ -395,7 +410,7 @@ async function runCmdTurn(
 			// cmd, so the Pi host never sees it. Block it with a generated mod and
 			// hand the model the exact MCP name to use instead. Users who prefer
 			// cmd's native agents can opt out with CMDCODE_BRIDGE_NATIVE_AGENT=allow.
-			if (tools.some((tool) => tool.name === "subagent_run") && env.CMDCODE_BRIDGE_NATIVE_AGENT !== "allow") {
+			if (!leanMode && tools.some((tool) => tool.name === "subagent_run") && env.CMDCODE_BRIDGE_NATIVE_AGENT !== "allow") {
 				try {
 					const modPath = writeSteeringMod(broker.dir, serverName);
 					payload = { ...payload, argv: [...payload.argv, "--mod", modPath] };
@@ -409,6 +424,31 @@ async function runCmdTurn(
 		}
 	}
 
+	if (leanMode) {
+		const systemPrompt = getCurrentSystemPrompt(context.messages);
+		try {
+			if (broker && serverName) {
+				const leanModPath = writeLeanMod(broker.dir, { systemPrompt, serverName });
+				payload = { ...payload, argv: [...payload.argv, "--mod", leanModPath] };
+			} else {
+				leanTempDir = createLeanTempDir();
+				const leanModPath = writeLeanMod(leanTempDir, { systemPrompt });
+				payload = { ...payload, argv: [...payload.argv, "--mod", leanModPath] };
+			}
+		} catch (error) {
+			if (leanTempDir) {
+				removeLeanTempDir(leanTempDir);
+				leanTempDir = undefined;
+			}
+			if (broker) {
+				broker.close();
+				await unregisterMcpServerBounded(bin, env, serverName, cwd);
+			}
+			finalize("error", `cannot write lean mod: ${(error as Error).message}`);
+			return;
+		}
+	}
+
 	let child;
 	try {
 		child = spawn(bin, payload.argv, {
@@ -418,6 +458,10 @@ async function runCmdTurn(
 		});
 		trackChild(child);
 	} catch (error) {
+		if (leanTempDir) {
+			removeLeanTempDir(leanTempDir);
+			leanTempDir = undefined;
+		}
 		if (broker) {
 			broker.close();
 			await unregisterMcpServerBounded(bin, env, serverName, cwd);

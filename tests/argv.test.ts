@@ -21,7 +21,7 @@ function okScenario(sessionId: string) {
 	};
 }
 
-test("argv: -p without a prompt value, --output-format json, --skip-onboarding, --trust, -m <id>, --yolo by default", async () => {
+test("argv: -p without a prompt value, --output-format json, --skip-onboarding, --trust, --no-plugins, --no-auto-update, -m <id>, --yolo, and lean mod by default", async () => {
 	const sb = sandbox();
 	setScenario(sb, okScenario("S1"));
 	await runTurn(testModel(MODEL_ID), "SYSTEM PROMPT TEXT", [userMsg("hello world")], {
@@ -33,14 +33,36 @@ test("argv: -p without a prompt value, --output-format json, --skip-onboarding, 
 	expect(flagValue(rec.argv, "--output-format")).toBe("json");
 	expect(rec.argv).toContain("--skip-onboarding");
 	expect(rec.argv).toContain("--trust");
+	expect(rec.argv).toContain("--no-plugins");
+	expect(rec.argv).toContain("--no-auto-update");
+	expect(rec.argv).toContain("--no-skills");
+	expect(rec.argv).not.toContain("--config");
 	expect(rec.argv).toContain("-m");
 	expect(flagValue(rec.argv, "-m")).toBe(MODEL_ID);
 	expect(rec.argv).toContain("--yolo");
 	expect(rec.argv).not.toContain("--resume");
+	expect(flagValue(rec.argv, "--mod")?.endsWith("pi-lean-mode.ts")).toBe(true);
 	expect(rec.argv.join(" ")).not.toContain("hello world");
 	const prompt = rec.stdin;
 	expect(prompt).toContain("hello world");
-	expect(prompt).toContain("SYSTEM PROMPT TEXT");
+	expect(prompt).not.toContain("SYSTEM PROMPT TEXT");
+});
+
+test("argv: CMDCODE_BRIDGE_CMD_LOOP=1 switches back to legacy flags and embeds system prompt", async () => {
+	const sb = sandbox();
+	setScenario(sb, okScenario("S1-LEGACY"));
+	await runTurn(testModel(MODEL_ID), "SYSTEM PROMPT TEXT", [userMsg("hello world")], {
+		env: stubEnv(sb, { CMDCODE_BRIDGE_CMD_LOOP: "1" }),
+		sessionId: "argv-1-legacy",
+	});
+	const rec = await waitForRecord(sb);
+	expect(rec.argv).toContain("--no-plugins");
+	expect(rec.argv).toContain("--no-auto-update");
+	expect(rec.argv).not.toContain("--config");
+	expect(rec.argv.some((arg) => arg.endsWith("pi-lean-mode.ts"))).toBe(false);
+	expect(flagValue(rec.argv, "--mod")?.endsWith("strip-commit-attribution.ts")).toBe(true);
+	expect(rec.stdin).toContain("SYSTEM PROMPT TEXT");
+	expect(rec.stdin).toContain("hello world");
 });
 
 test("argv: --yolo is on by default and only CMDCODE_BRIDGE_YOLO=0 turns it off", async () => {

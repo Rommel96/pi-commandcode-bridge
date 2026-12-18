@@ -87,12 +87,13 @@ test("tools present: cmd tool call yields toolCall event and stopReason: 'toolUs
 
 	const argv = seenArgv[0];
 	expect(argv).toBeDefined();
-	const modPath = argv!.find((arg) => arg.endsWith("pi-delegation-guard.ts"));
+	expect(argv!.some((arg) => arg.endsWith("pi-delegation-guard.ts"))).toBe(false);
+	const modPath = argv!.find((arg) => arg.endsWith("pi-lean-mode.ts"));
 	expect(modPath).toBeDefined();
 	expect(existsSync(modPath!)).toBe(true);
 	const modSource = readFileSync(modPath!, "utf8");
-	expect(modSource).toContain("__subagent_run");
-	expect(modSource).toContain("Do not retry agent");
+	expect(modSource).toContain("transformSystemPrompt");
+	expect(modSource).toContain("mcp__pi-cmd-bridge-");
 
 	const toolStarts = events.filter((e) => e.type === "toolcall_start");
 	const toolEnds = events.filter((e) => e.type === "toolcall_end");
@@ -147,13 +148,13 @@ test("tools present: cmd tool call yields toolCall event and stopReason: 'toolUs
 	expect(fullText).toContain("Finished delegation.");
 });
 
-test("CMDCODE_BRIDGE_NATIVE_AGENT=allow keeps cmd's native agent tool", async () => {
+test("legacy mode (CMDCODE_BRIDGE_CMD_LOOP=1) passes pi-delegation-guard.ts and CMDCODE_BRIDGE_NATIVE_AGENT=allow omits it", async () => {
 	const sb = sandbox();
 	setScenario(sb, {
 		script: [
 			{ emit_argv: true },
-			{ emit: runStart("S-NATIVE") },
-			{ emit: resultLine("S-NATIVE", "ok") },
+			{ emit: runStart("S-LEGACY-GUARD") },
+			{ emit: resultLine("S-LEGACY-GUARD", "ok") },
 		],
 	});
 
@@ -163,17 +164,53 @@ test("CMDCODE_BRIDGE_NATIVE_AGENT=allow keeps cmd's native agent tool", async ()
 		tools: [SUBAGENT_TOOL],
 	});
 	const seenArgv: string[][] = [];
+	let guardSource: string | undefined;
 	const events = await collectEvents(
 		streamSimple(testModel(MODEL_ID), context, {
-			env: stubEnv(sb, { CMDCODE_BRIDGE_NATIVE_AGENT: "allow" }),
-			sessionId: "native-agent-allow",
-			onProviderStreamEvent: captureArgv(seenArgv),
+			env: stubEnv(sb, { CMDCODE_BRIDGE_CMD_LOOP: "1" }),
+			sessionId: "legacy-guard",
+			onProviderStreamEvent: async (data) => {
+				await captureArgv(seenArgv)(data);
+				const event = (data as { event?: { type?: string; argv?: string[] } })?.event;
+				if (event?.type === "stub_argv" && Array.isArray(event.argv)) {
+					const guardPath = event.argv.find((arg) => arg.endsWith("pi-delegation-guard.ts"));
+					if (guardPath && existsSync(guardPath)) {
+						guardSource = readFileSync(guardPath, "utf8");
+					}
+				}
+			},
 		}),
 	);
 
 	expect(events.some((e) => e.type === "done")).toBe(true);
 	expect(seenArgv).toHaveLength(1);
-	expect(seenArgv[0]!.some((arg) => arg.endsWith("pi-delegation-guard.ts"))).toBe(false);
+	const guardPath = seenArgv[0]!.find((arg) => arg.endsWith("pi-delegation-guard.ts"));
+	expect(guardPath).toBeDefined();
+	expect(seenArgv[0]!.some((arg) => arg.endsWith("pi-lean-mode.ts"))).toBe(false);
+	expect(guardSource).toContain("__subagent_run");
+	expect(guardSource).toContain("Do not retry agent");
+
+	const sb2 = sandbox();
+	setScenario(sb2, {
+		script: [
+			{ emit_argv: true },
+			{ emit: runStart("S-NATIVE") },
+			{ emit: resultLine("S-NATIVE", "ok") },
+		],
+	});
+
+	const seenArgv2: string[][] = [];
+	const events2 = await collectEvents(
+		streamSimple(testModel(MODEL_ID), context, {
+			env: stubEnv(sb2, { CMDCODE_BRIDGE_CMD_LOOP: "1", CMDCODE_BRIDGE_NATIVE_AGENT: "allow" }),
+			sessionId: "native-agent-allow",
+			onProviderStreamEvent: captureArgv(seenArgv2),
+		}),
+	);
+
+	expect(events2.some((e) => e.type === "done")).toBe(true);
+	expect(seenArgv2).toHaveLength(1);
+	expect(seenArgv2[0]!.some((arg) => arg.endsWith("pi-delegation-guard.ts"))).toBe(false);
 });
 
 test("runs without subagent_run do not add the guard mod", async () => {
