@@ -151,6 +151,23 @@ describe("snapshot cache", () => {
 		expect(readdirSync(path.dirname(box.cache))).toEqual(["models.json"]);
 	});
 
+	test("concurrent writes in the same process write atomically and leave no .tmp files behind", async () => {
+		const box = catalogBox();
+		await Promise.all(
+			Array.from({ length: 12 }, (_, i) =>
+				Promise.resolve().then(() =>
+					writeSnapshot(box.cache, { ...snapshot, savedAt: 1000 + i }),
+				),
+			),
+		);
+		const read = readSnapshot(box.cache);
+		expect(read).not.toBeNull();
+		expect(read!.version).toBe(1);
+		const files = readdirSync(path.dirname(box.cache));
+		expect(files).toEqual(["models.json"]);
+		expect(files.some((f) => f.endsWith(".tmp"))).toBe(false);
+	});
+
 	test("missing, corrupt or wrong-version files read as null", () => {
 		const box = catalogBox();
 		expect(readSnapshot(box.cache)).toBeNull();
@@ -379,6 +396,42 @@ describe("loadModelSpecs", () => {
 		await loadModelSpecs({ env: box.env });
 		const refreshed = await waitFor(() => (readSnapshot(box.cache)?.models.length === 6 ? true : null), 15_000);
 		expect(refreshed).toBe(true);
+	});
+
+	test("cold discovery emits the progress notice, while fresh and stale caches stay quiet", async () => {
+		const box = catalogBox();
+		const coldLogs: string[] = [];
+		await loadModelSpecs({ env: box.env, log: (msg) => coldLogs.push(msg) });
+		expect(coldLogs).toEqual([
+			"[pi-commandcode-bridge] Discovering Command Code models from cmd (first run, cached for 24h)...",
+		]);
+
+		const freshLogs: string[] = [];
+		await loadModelSpecs({ env: box.env, log: (msg) => freshLogs.push(msg) });
+		expect(freshLogs).toEqual([]);
+
+		writeSnapshot(box.cache, {
+			version: 1,
+			savedAt: Date.now() - 48 * HOUR,
+			models: [{ id: "old/model", description: "", efforts: [] }],
+		});
+		const staleLogs: string[] = [];
+		await loadModelSpecs({ env: box.env, log: (msg) => staleLogs.push(msg) });
+		expect(staleLogs).toEqual([]);
+	});
+
+	test("CMDCODE_BRIDGE_REFRESH=1 emits the progress notice", async () => {
+		const box = catalogBox({ CMDCODE_BRIDGE_REFRESH: "1" });
+		writeSnapshot(box.cache, {
+			version: 1,
+			savedAt: Date.now(),
+			models: [{ id: "old/model", description: "", efforts: [] }],
+		});
+		const logs: string[] = [];
+		await loadModelSpecs({ env: box.env, log: (msg) => logs.push(msg) });
+		expect(logs).toEqual([
+			"[pi-commandcode-bridge] Discovering Command Code models from cmd (first run, cached for 24h)...",
+		]);
 	});
 });
 

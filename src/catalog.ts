@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	closeSync,
 	mkdirSync,
@@ -126,7 +127,7 @@ export function readSnapshot(file: string): CatalogSnapshot | null {
 /** Atomic write (temporary file, then rename) so a reader never sees a partial file. */
 export function writeSnapshot(file: string, snapshot: CatalogSnapshot): void {
 	mkdirSync(path.dirname(file), { recursive: true });
-	const tmp = `${file}.${process.pid}.tmp`;
+	const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
 		writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
 		renameSync(tmp, file);
@@ -335,6 +336,8 @@ function refreshInBackground(env: NodeJS.ProcessEnv, file: string, previous: Cat
 
 export interface LoadOptions {
 	env: NodeJS.ProcessEnv;
+	/** Optional logger for cold-start discovery progress; defaults to `process.stderr`. */
+	log?: (message: string) => void;
 }
 
 /**
@@ -346,7 +349,7 @@ export interface LoadOptions {
  *   table applies when `cmd` cannot be queried.
  */
 export async function loadModelSpecs(options: LoadOptions): Promise<CmdModelSpec[]> {
-	const { env } = options;
+	const { env, log = (msg: string) => process.stderr.write(`${msg}\n`) } = options;
 	const file = cachePath(env);
 	const filter = compileFilter(env.CMDCODE_BRIDGE_MODELS);
 	const cached = readSnapshot(file);
@@ -356,6 +359,7 @@ export async function loadModelSpecs(options: LoadOptions): Promise<CmdModelSpec
 		if (!isFresh(cached, Date.now(), ttlMs(env))) refreshInBackground(env, file, cached);
 		return specsFromSnapshot(cached, filter);
 	}
+	log("[pi-commandcode-bridge] Discovering Command Code models from cmd (first run, cached for 24h)...");
 	try {
 		return specsFromSnapshot(await refresh(env, file, cached, false), filter);
 	} catch {
