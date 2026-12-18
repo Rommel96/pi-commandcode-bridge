@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/Rommel96/pi-commandcode-bridge/compare/pi-commandcode-bridge-v0.4.0...pi-commandcode-bridge-v0.5.0) (2026-12-18)
+
+
+### Features
+
+* add lean pure-Pi mode to eliminate ~18K cmd system prompt and tool overhead ([b2b0d0f](https://github.com/Rommel96/pi-commandcode-bridge/commit/b2b0d0f441e4f59480f36f5a0f2a4741f3c71dcd))
+
+
+### Documentation
+
+* document lean mode default and CMDCODE_BRIDGE_CMD_LOOP opt-out ([7e8eb8e](https://github.com/Rommel96/pi-commandcode-bridge/commit/7e8eb8ed2df31ce26c444a66c46174ffc806c725))
+
 ## [0.4.0](https://github.com/Rommel96/pi-commandcode-bridge/compare/pi-commandcode-bridge-v0.3.0...pi-commandcode-bridge-v0.4.0) (2026-12-18)
 
 
